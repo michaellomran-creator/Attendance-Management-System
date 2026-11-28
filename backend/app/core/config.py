@@ -43,7 +43,15 @@ class Settings(BaseSettings):
     BACKEND_CORS_ORIGINS: str = (
         "http://localhost:3000,http://localhost:3001,https://staff-attendance-brown.vercel.app"
     )
-    BACKEND_CORS_ORIGIN_REGEX: Optional[str] = r"^https://.*\.vercel\.app$"
+    BACKEND_CORS_ORIGIN_REGEX: Optional[str] = None
+
+    @field_validator("BACKEND_CORS_ORIGIN_REGEX", mode="before")
+    @classmethod
+    def normalize_cors_origin_regex(cls, value: Optional[str]) -> Optional[str]:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        return cleaned or None
 
     SEED_DEMO_DATA: bool = False
     PLATFORM_ADMIN_EMAIL: str = "platform-admin@noramdigital.com"
@@ -51,11 +59,14 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> List[str]:
-        return [
-            origin.strip()
-            for origin in self.BACKEND_CORS_ORIGINS.split(",")
-            if origin.strip()
-        ]
+        seen: set[str] = set()
+        origins: List[str] = []
+        for raw_origin in self.BACKEND_CORS_ORIGINS.split(","):
+            origin = raw_origin.strip()
+            if origin and origin not in seen:
+                seen.add(origin)
+                origins.append(origin)
+        return origins
 
 
 settings = Settings()

@@ -371,13 +371,132 @@ def test_cors_allows_production_vercel_origin_and_blocks_untrusted(
         allowed.headers.get("access-control-allow-origin")
         == "https://staff-attendance-brown.vercel.app"
     )
+    assert allowed.headers.get("access-control-allow-credentials") == "true"
 
-    disallowed = client.options(
-        "/api/v1/auth/login",
-        headers={
-            "Origin": "https://evil-untrusted-origin.example.com",
-            "Access-Control-Request-Method": "POST",
-        },
-    )
-    assert disallowed.status_code == 400
-    assert disallowed.headers.get("access-control-allow-origin") is None
+    for untrusted_origin in (
+        "https://evil-test.vercel.app",
+        "https://random-preview-123.vercel.app",
+        "https://staff-attendance-brown.vercel.app.evil.vercel.app",
+        "https://evil-untrusted-origin.example.com",
+    ):
+        disallowed = client.options(
+            "/api/v1/auth/login",
+            headers={
+                "Origin": untrusted_origin,
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert disallowed.status_code == 400
+        assert disallowed.headers.get("access-control-allow-origin") is None
+
+
+def test_cors_missing_or_empty_regex_never_restores_wildcard_and_restricts_credentials() -> None:
+    from app.core.config import Settings
+    from app.main import create_app, resolve_cors_options
+
+    for regex_value in (None, "", "   "):
+        cfg = (
+            Settings(_env_file=None)
+            if regex_value is None
+            else Settings(_env_file=None, BACKEND_CORS_ORIGIN_REGEX=regex_value)
+        )
+        assert cfg.BACKEND_CORS_ORIGIN_REGEX is None
+        cors_opts = resolve_cors_options(cfg)
+        assert cors_opts["allow_origin_regex"] is None
+        assert cors_opts["allow_credentials"] is True
+
+        with TestClient(create_app(cfg)) as isolated_client:
+            ok_res = isolated_client.options(
+                "/api/v1/auth/login",
+                headers={
+                    "Origin": "https://staff-attendance-brown.vercel.app",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert ok_res.status_code == 200
+            assert (
+                ok_res.headers.get("access-control-allow-origin")
+                == "https://staff-attendance-brown.vercel.app"
+            )
+            assert ok_res.headers.get("access-control-allow-credentials") == "true"
+
+            for bad_origin in (
+                "https://evil-test.vercel.app",
+                "https://any-other-app.vercel.app",
+            ):
+                bad_res = isolated_client.options(
+                    "/api/v1/auth/login",
+                    headers={
+                        "Origin": bad_origin,
+                        "Access-Control-Request-Method": "POST",
+                    },
+                )
+                assert bad_res.status_code == 400
+                assert bad_res.headers.get("access-control-allow-origin") is None
+
+    wildcard_cfg = Settings(_env_file=None, BACKEND_CORS_ORIGINS="*")
+    wildcard_opts = resolve_cors_options(wildcard_cfg)
+    assert wildcard_opts["allow_origins"] == ["*"]
+    assert wildcard_opts["allow_origin_regex"] is None
+    assert wildcard_opts["allow_credentials"] is False
+
+    with TestClient(create_app(wildcard_cfg)) as wildcard_client:
+        res = wildcard_client.options(
+            "/api/v1/auth/login",
+            headers={
+                "Origin": "https://evil-test.vercel.app",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert res.headers.get("access-control-allow-credentials") is None
+
+    empty_origins_cfg = Settings(_env_file=None, BACKEND_CORS_ORIGINS="")
+    empty_opts = resolve_cors_options(empty_origins_cfg)
+    assert empty_opts["allow_origins"] == []
+    assert empty_opts["allow_origin_regex"] is None
+    assert empty_opts["allow_credentials"] is False
+
+
+def test_cors_configured_regex_cannot_grant_arbitrary_vercel_preview_access() -> None:
+    from app.core.config import Settings
+    from app.main import create_app, resolve_cors_options
+
+    for app_env in ("production", "development"):
+        cfg = Settings(
+            _env_file=None,
+            APP_ENV=app_env,
+            BACKEND_CORS_ORIGIN_REGEX=r"^https://.*\.vercel\.app$",
+        )
+        cors_opts = resolve_cors_options(cfg)
+        assert cors_opts["allow_origin_regex"] is None
+        assert cors_opts["allow_credentials"] is True
+
+        with TestClient(create_app(cfg)) as isolated_client:
+            prod_res = isolated_client.options(
+                "/api/v1/auth/login",
+                headers={
+                    "Origin": "https://staff-attendance-brown.vercel.app",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert prod_res.status_code == 200
+            assert (
+                prod_res.headers.get("access-control-allow-origin")
+                == "https://staff-attendance-brown.vercel.app"
+            )
+            assert prod_res.headers.get("access-control-allow-credentials") == "true"
+
+            for preview_origin in (
+                "https://evil-test.vercel.app",
+                "https://staff-attendance-brown-git-main-team.vercel.app",
+                "https://preview-12345.vercel.app",
+            ):
+                bad_res = isolated_client.options(
+                    "/api/v1/auth/login",
+                    headers={
+                        "Origin": preview_origin,
+                        "Access-Control-Request-Method": "POST",
+                    },
+                )
+                assert bad_res.status_code == 400
+                assert bad_res.headers.get("access-control-allow-origin") is None
