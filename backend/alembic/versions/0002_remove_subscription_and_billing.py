@@ -1,6 +1,6 @@
 """Remove subscription plans, subscriptions, and billing grace period.
 
-Revision ID: 0002_remove_subscription_and_billing
+Revision ID: 0002_remove_billing
 Revises: 0001_initial_schema
 Create Date: 2026-11-26
 
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "0002_remove_subscription_and_billing"
+revision: str = "0002_remove_billing"
 down_revision: Union[str, None] = "0001_initial_schema"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

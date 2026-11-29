@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 from alembic import context
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 import sqlalchemy
 
 from app.core.config import Settings
@@ -73,3 +74,16 @@ def test_alembic_env_runs_online_and_offline_with_percent_encoded_url(
 
     runpy.run_path("alembic/env.py", run_name="__main__")
     assert configure_mock.call_args.kwargs["url"] == sample_url
+
+
+def test_alembic_revision_ids_fit_varchar_32_and_single_head() -> None:
+    script = ScriptDirectory.from_config(Config("alembic.ini"))
+    revisions = list(script.walk_revisions())
+    assert len(revisions) == 2
+    for rev in revisions:
+        assert len(rev.revision) <= 32, f"Revision ID exceeds 32 chars: {rev.revision}"
+
+    heads = script.get_heads()
+    assert heads == ["0002_remove_billing"]
+    head_rev = script.get_revision(heads[0])
+    assert head_rev.down_revision == "0001_initial_schema"
