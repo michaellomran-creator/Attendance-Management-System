@@ -2,6 +2,8 @@ from typing import List, Optional
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD = "ChangeMeDevAdmin!2026"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -55,7 +57,7 @@ class Settings(BaseSettings):
 
     SEED_DEMO_DATA: bool = False
     PLATFORM_ADMIN_EMAIL: str = "platform-admin@noramdigital.com"
-    PLATFORM_ADMIN_PASSWORD: str = "ChangeMeDevAdmin!2026"
+    PLATFORM_ADMIN_PASSWORD: str = DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD
 
     @property
     def cors_origins_list(self) -> List[str]:

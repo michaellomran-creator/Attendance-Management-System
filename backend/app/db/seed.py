@@ -1,8 +1,15 @@
 from datetime import date, time
+from typing import Optional
+
+from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import (
+    DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD,
+    Settings,
+    settings,
+)
 from app.core.database import SessionLocal
 from app.core.security import hash_secret
 from app.models.employee import Employee, EmployeeCredential
@@ -16,25 +23,78 @@ from app.services.platform_service import (
 )
 from app.services.rbac_service import ensure_platform_roles
 
+MIN_PRODUCTION_ADMIN_PASSWORD_LENGTH = 12
+MAX_PRODUCTION_ADMIN_PASSWORD_LENGTH = 128
 
-def seed_initial_platform(db: Session) -> User:
+
+def validate_seed_credentials(seed_settings: Settings) -> None:
+    """Reject missing, default, or weak Platform Admin credentials when APP_ENV=production."""
+    if seed_settings.APP_ENV.strip().lower() != "production":
+        return
+
+    email_raw = (seed_settings.PLATFORM_ADMIN_EMAIL or "").strip()
+    if not email_raw:
+        raise ValueError(
+            "Refusing production seed: PLATFORM_ADMIN_EMAIL must be set and non-empty when APP_ENV=production."
+        )
+    try:
+        validate_email(email_raw, check_deliverability=False)
+    except EmailNotValidError as exc:
+        raise ValueError(
+            "Refusing production seed: PLATFORM_ADMIN_EMAIL must be a valid email address when APP_ENV=production."
+        ) from exc
+
+    password = seed_settings.PLATFORM_ADMIN_PASSWORD or ""
+    if not password.strip():
+        raise ValueError(
+            "Refusing production seed: PLATFORM_ADMIN_PASSWORD must be set and non-empty when APP_ENV=production."
+        )
+    if (
+        password == DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD
+        or password.strip() == DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD
+    ):
+        raise ValueError(
+            "Refusing production seed: PLATFORM_ADMIN_PASSWORD cannot use the development default password when APP_ENV=production."
+        )
+    if (
+        len(password) < MIN_PRODUCTION_ADMIN_PASSWORD_LENGTH
+        or len(password) > MAX_PRODUCTION_ADMIN_PASSWORD_LENGTH
+    ):
+        raise ValueError(
+            f"Refusing production seed: PLATFORM_ADMIN_PASSWORD must be between {MIN_PRODUCTION_ADMIN_PASSWORD_LENGTH} and {MAX_PRODUCTION_ADMIN_PASSWORD_LENGTH} characters when APP_ENV=production."
+        )
+    has_upper = any(c.isupper() for c in password)
+    has_lower = any(c.islower() for c in password)
+    has_digit = any(c.isdigit() for c in password)
+    has_symbol = any(not c.isalnum() and not c.isspace() for c in password)
+    if not (has_upper and has_lower and has_digit and has_symbol):
+        raise ValueError(
+            "Refusing production seed: PLATFORM_ADMIN_PASSWORD must include uppercase, lowercase, digit, and special characters when APP_ENV=production."
+        )
+
+
+def seed_initial_platform(
+    db: Session, seed_settings: Optional[Settings] = None
+) -> User:
     """Seed platform permissions, platform owner role, platform settings, and owner account."""
+    cfg = seed_settings or settings
+    validate_seed_credentials(cfg)
+
     platform_role = ensure_platform_roles(db)
     get_or_create_platform_settings(db)
 
+    admin_email = cfg.PLATFORM_ADMIN_EMAIL.strip().lower()
     admin = (
-        db.execute(
-            select(User).where(User.email == settings.PLATFORM_ADMIN_EMAIL.lower())
-        )
+        db.execute(select(User).where(User.email == admin_email))
         .scalars()
         .first()
     )
     if not admin:
         admin = User(
             organization_id=None,
-            email=settings.PLATFORM_ADMIN_EMAIL.lower(),
+            email=admin_email,
             full_name="NORAM Platform Administrator",
-            password_hash=hash_secret(settings.PLATFORM_ADMIN_PASSWORD),
+            password_hash=hash_secret(cfg.PLATFORM_ADMIN_PASSWORD),
             is_platform_admin=True,
             is_active=True,
         )
@@ -152,6 +212,7 @@ def seed_demonstration_data(db: Session, platform_admin: User) -> None:
 
 
 if __name__ == "__main__":
+    validate_seed_credentials(settings)
     with SessionLocal() as db:
         admin = seed_initial_platform(db)
         if settings.SEED_DEMO_DATA:
