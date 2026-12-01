@@ -318,7 +318,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore network/token errors during logout; local session is already cleared.
     }
-    router.replace("/login");
+    router.replace("/");
   }, [resetClientAuthState, router]);
 
   const hasPermission = useCallback(

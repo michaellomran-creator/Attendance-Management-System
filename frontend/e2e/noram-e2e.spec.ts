@@ -11,8 +11,12 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/");
 
-    const employeeSection = page.getByLabel("Employee Attendance Portal");
-    const adminSection = page.getByLabel("Administrator Sign-In");
+    const employeeSection = page.getByRole("region", {
+      name: "Employee Attendance Portal",
+    });
+    const adminSection = page.getByRole("region", {
+      name: "Administrator Sign-In",
+    });
     await expect(employeeSection).toBeVisible();
     await expect(adminSection).toBeVisible();
 
@@ -58,6 +62,13 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
       () => document.documentElement.scrollWidth > window.innerWidth
     );
     expect(overflow).toBe(false);
+    await expect(employeeSection).toBeVisible();
+    await expect(adminSection).toBeVisible();
+
+    // Navigating to obsolete /login redirects directly to the dual-portal homepage /
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/login");
+    await expect(page).toHaveURL(/\/$/);
     await expect(employeeSection).toBeVisible();
     await expect(adminSection).toBeVisible();
   });
@@ -147,7 +158,10 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
       localStorage.getItem("noram_refresh_token")
     );
     await page.getByRole("button", { name: "Sign out" }).click();
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.getByRole("region", { name: "Administrator Sign-In" })
+    ).toBeVisible();
     if (platformRefresh) {
       const revokedRefresh = await request.post(`${API_BASE}/auth/refresh`, {
         data: { refresh_token: platformRefresh },
@@ -362,7 +376,10 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await expect(signOutBtn).toBeVisible();
     await signOutBtn.click();
 
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.getByRole("region", { name: "Administrator Sign-In" })
+    ).toBeVisible();
     const postLogoutStorage = await page.evaluate(() => ({
       access: localStorage.getItem("noram_access_token"),
       refresh: localStorage.getItem("noram_refresh_token"),
@@ -377,7 +394,17 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     });
     expect(refreshRes.status()).toBe(401);
 
-    // Browser Back must not restore Platform Console (logout replaced /platform with /login)
+    // Refreshing / after logout preserves the clean dual-portal landing page
+    await page.reload();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.getByRole("region", { name: "Employee Attendance Portal" })
+    ).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "Administrator Sign-In" })
+    ).toBeVisible();
+
+    // Browser Back must not restore Platform Console
     await page.goBack();
     await expect(page).toHaveURL(/\/$/);
     await expect(
@@ -385,9 +412,9 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     ).toHaveCount(0);
     await expect(page.getByText(`Signed in as ${PLATFORM_EMAIL}`)).toHaveCount(0);
 
-    // Direct navigation to /platform while signed out must redirect to /login
+    // Direct navigation to /platform while signed out must redirect to /
     await page.goto("/platform");
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
     await expect(
       page.getByRole("heading", { name: "Platform Owner Console" })
     ).toHaveCount(0);
@@ -399,11 +426,12 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
 
-    // A. Platform Admin: visit /platform -> /settings (redirects to /platform, leaving history entry) -> Sign Out -> Back
+    // A. Platform Admin: sign in via / (verify /login redirects to /), visit multiple states -> Sign Out -> / -> Back
     await page.goto("/login");
-    await page.getByPlaceholder("name@organization.com").fill(PLATFORM_EMAIL);
-    await page.getByPlaceholder("••••••••").fill(PLATFORM_PASS);
-    await page.getByRole("button", { name: "Sign In" }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByLabel("Email address").fill(PLATFORM_EMAIL);
+    await page.getByLabel("Password", { exact: true }).fill(PLATFORM_PASS);
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
     await expect(page).toHaveURL(/\/platform/);
     await expect(
       page.getByRole("heading", { name: "Platform Owner Console" })
@@ -415,18 +443,21 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     ).toBeVisible();
 
     await page.getByRole("button", { name: "Sign Out" }).click();
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.getByRole("region", { name: "Administrator Sign-In" })
+    ).toBeVisible();
 
     await page.goBack();
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
     await expect(
       page.getByRole("heading", { name: "Platform Owner Console" })
     ).toHaveCount(0);
 
-    // B. Organization Admin: /dashboard -> /employees -> /settings -> Sign Out -> repeated Back
-    await page.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
-    await page.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
-    await page.getByRole("button", { name: "Sign In" }).click();
+    // B. Organization Admin: sign in via /, /dashboard -> /employees -> /settings -> Sign Out -> / -> repeated Back
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
     await expect(page).toHaveURL(/\/dashboard/);
     await expect(
       page.getByRole("heading", { name: "Workforce Attendance Overview" })
@@ -445,31 +476,34 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     ).toBeVisible();
 
     await page.getByRole("button", { name: "Sign Out" }).click();
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.getByRole("region", { name: "Administrator Sign-In" })
+    ).toBeVisible();
 
     // Repeated browser Back steps across previous protected routes must never expose dashboard UI
     await page.goBack();
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
     await expect(page.getByRole("heading", { name: "Employee Directory" })).toHaveCount(0);
     await expect(
       page.getByRole("heading", { name: "Workforce Attendance Overview" })
     ).toHaveCount(0);
 
     await page.goBack();
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
     await expect(
       page.getByRole("heading", { name: "Workforce Attendance Overview" })
     ).toHaveCount(0);
   });
 
-  test("C: Failed token refresh clears React auth state and redirects immediately to /login", async ({
+  test("C: Failed token refresh clears React auth state and redirects immediately to /", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto("/login");
-    await page.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
-    await page.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
-    await page.getByRole("button", { name: "Sign In" }).click();
+    await page.goto("/");
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
     await expect(page).toHaveURL(/\/dashboard/);
 
     await page.route("**/api/v1/employees**", async (route) => {
@@ -489,7 +523,7 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
 
     await page.getByRole("link", { name: "Employees" }).click();
 
-    await expect(page).toHaveURL(/\/login/);
+    await expect(page).toHaveURL(/\/$/);
     const storageState = await page.evaluate(() => ({
       access: localStorage.getItem("noram_access_token"),
       refresh: localStorage.getItem("noram_refresh_token"),
@@ -506,20 +540,20 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
   }) => {
     const pageA = await context.newPage();
     await pageA.setViewportSize({ width: 1280, height: 800 });
-    await pageA.goto("/login");
-    await pageA.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
-    await pageA.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
-    await pageA.getByRole("button", { name: "Sign In" }).click();
+    await pageA.goto("/");
+    await pageA.getByLabel("Email address").fill("admin@horizon.example.com");
+    await pageA.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await pageA.getByRole("button", { name: "Sign In", exact: true }).click();
     await expect(pageA).toHaveURL(/\/dashboard/);
     await expect(pageA.getByText("Grand Horizon Hotel").first()).toBeVisible();
     await expect(pageA.getByText("Horizon Admin").first()).toBeVisible();
 
     const pageB = await context.newPage();
     await pageB.setViewportSize({ width: 1280, height: 800 });
-    await pageB.goto("/login");
-    await pageB.getByPlaceholder("name@organization.com").fill("admin@betaclinic.example.com");
-    await pageB.getByPlaceholder("••••••••").fill("BetaAdmin!2026");
-    await pageB.getByRole("button", { name: "Sign In" }).click();
+    await pageB.goto("/");
+    await pageB.getByLabel("Email address").fill("admin@betaclinic.example.com");
+    await pageB.getByLabel("Password", { exact: true }).fill("BetaAdmin!2026");
+    await pageB.getByRole("button", { name: "Sign In", exact: true }).click();
     await expect(pageB).toHaveURL(/\/dashboard/);
     await expect(pageB.getByText("Beta Care Clinic").first()).toBeVisible();
 
@@ -528,10 +562,10 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await expect(pageA.getByText("Beta Admin").first()).toBeVisible();
     await expect(pageA.getByText("Horizon Admin")).toHaveCount(0);
 
-    // Signing out in Tab B must immediately sign out Tab A as well
+    // Signing out in Tab B must immediately redirect both tabs to /
     await pageB.getByRole("button", { name: "Sign Out" }).click();
-    await expect(pageB).toHaveURL(/\/login/);
-    await expect(pageA).toHaveURL(/\/login/);
+    await expect(pageB).toHaveURL(/\/$/);
+    await expect(pageA).toHaveURL(/\/$/);
 
     await pageA.close();
     await pageB.close();
@@ -542,11 +576,11 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
 
-    // Start with an authenticated Org Admin session, then navigate to /
-    await page.goto("/login");
-    await page.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
-    await page.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
-    await page.getByRole("button", { name: "Sign In" }).click();
+    // Start with an authenticated Org Admin session via /, then reload /
+    await page.goto("/");
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
     await expect(page).toHaveURL(/\/dashboard/);
 
     const staleOrgProfile = await page.evaluate(() =>

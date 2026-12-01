@@ -117,7 +117,7 @@ export function AppShell({
 
   useEffect(() => {
     if (!loading && !user) {
-      router.replace("/login");
+      router.replace("/");
       return;
     }
     if (!loading && user && requirePlatformAdmin && !user.is_platform_admin) {
