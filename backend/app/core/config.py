@@ -1,8 +1,14 @@
+import os
 from typing import List, Optional
-from pydantic import field_validator
+from urllib.parse import urlparse
+
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD = "ChangeMeDevAdmin!2026"
+DEV_DEFAULT_SECRET_KEY = (
+    "dev-only-insecure-key-change-in-production-64-chars-minimum-123456"
+)
 
 
 class Settings(BaseSettings):
@@ -32,7 +38,7 @@ class Settings(BaseSettings):
             return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
         return cleaned
 
-    SECRET_KEY: str = "dev-only-insecure-key-change-in-production-64-chars-minimum-123456"
+    SECRET_KEY: str = DEV_DEFAULT_SECRET_KEY
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -58,6 +64,37 @@ class Settings(BaseSettings):
     SEED_DEMO_DATA: bool = False
     PLATFORM_ADMIN_EMAIL: str = "platform-admin@noramdigital.com"
     PLATFORM_ADMIN_PASSWORD: str = DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD
+
+    @property
+    def is_production(self) -> bool:
+        return (
+            self.APP_ENV.strip().lower() == "production"
+            or os.environ.get("VERCEL_ENV", "").strip().lower() == "production"
+        )
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> "Settings":
+        if not self.is_production:
+            return self
+
+        parsed = urlparse((self.DATABASE_URL or "").strip())
+        host = (parsed.hostname or "").strip().lower()
+        if (
+            not parsed.scheme.startswith("postgresql")
+            or not host
+            or host in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise ValueError(
+                "Invalid production configuration: DATABASE_URL must target a non-localhost PostgreSQL host."
+            )
+
+        secret = (self.SECRET_KEY or "").strip()
+        if not secret or secret == DEV_DEFAULT_SECRET_KEY or len(secret) < 32:
+            raise ValueError(
+                "Invalid production configuration: SECRET_KEY must be set to a strong non-default value (>= 32 characters)."
+            )
+
+        return self
 
     @property
     def cors_origins_list(self) -> List[str]:

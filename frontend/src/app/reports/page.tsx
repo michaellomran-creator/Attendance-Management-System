@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Download } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -15,34 +15,31 @@ export default function ReportsPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const today = new Date();
-    setReportDate(today.toISOString().slice(0, 10));
-    setYear(today.getFullYear());
-    setMonth(today.getMonth() + 1);
-  }, []);
-
-  const loadReport = useCallback(async () => {
-    setError(null);
-    try {
-      if (tab === "daily") {
-        const data = await apiFetch<Record<string, unknown>[]>(
-          `/reports/daily?report_date=${reportDate}`
-        );
-        setRows(data);
-      } else {
-        const data = await apiFetch<Record<string, unknown>[]>(
-          `/reports/monthly?year=${year}&month=${month}`
-        );
-        setRows(data);
+    let cancelled = false;
+    (async () => {
+      try {
+        const data =
+          tab === "daily"
+            ? await apiFetch<Record<string, unknown>[]>(
+                `/reports/daily?report_date=${reportDate}`
+              )
+            : await apiFetch<Record<string, unknown>[]>(
+                `/reports/monthly?year=${year}&month=${month}`
+              );
+        if (!cancelled) {
+          setRows(data);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load report");
+        }
       }
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to load report");
-    }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [tab, reportDate, year, month]);
-
-  useEffect(() => {
-    loadReport();
-  }, [loadReport]);
 
   const handleExport = async (format: "csv" | "xlsx") => {
     try {

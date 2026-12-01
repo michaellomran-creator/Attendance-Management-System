@@ -35,13 +35,6 @@ export default function CorrectionsPage() {
   });
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setForm((prev) => ({
-      ...prev,
-      target_date: prev.target_date || new Date().toISOString().slice(0, 10),
-    }));
-  }, []);
-
   const loadData = useCallback(async () => {
     try {
       const data = await apiFetch<CorrectionRequest[]>("/corrections");
@@ -52,8 +45,27 @@ export default function CorrectionsPage() {
   }, []);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await apiFetch<CorrectionRequest[]>("/corrections");
+        if (!cancelled) {
+          setRequests(data);
+          setForm((prev) => ({
+            ...prev,
+            target_date: prev.target_date || new Date().toISOString().slice(0, 10),
+          }));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load corrections");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

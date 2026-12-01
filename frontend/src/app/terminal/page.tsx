@@ -51,7 +51,6 @@ export default function AttendanceTerminalPage() {
 
   // Live clock tick
   useEffect(() => {
-    setNow(new Date());
     const timer = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);
@@ -76,14 +75,46 @@ export default function AttendanceTerminalPage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const params = new URLSearchParams(window.location.search);
-    const urlToken = params.get("token");
-    const saved = urlToken || localStorage.getItem("noram_terminal_token") || "";
-    if (saved) {
-      setTokenInput(saved);
-      loadTerminalInfo(saved);
+    const urlToken = params.get("token") || params.get("terminal_token");
+    if (urlToken) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("token");
+      url.searchParams.delete("terminal_token");
+      window.history.replaceState({}, "", url.toString());
     }
-  }, [loadTerminalInfo]);
+    const saved = urlToken || localStorage.getItem("noram_terminal_token") || "";
+    if (!saved) return;
+
+    (async () => {
+      try {
+        const info = await apiFetch<TerminalInfo>("/terminals/kiosk/info", {
+          terminalToken: saved,
+        });
+        localStorage.setItem("noram_terminal_token", saved);
+        if (!cancelled) {
+          setTokenInput(saved);
+          setTerminalToken(saved);
+          setTerminalInfo(info);
+          setSetupError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setTokenInput(saved);
+          setTerminalInfo(null);
+          setSetupError(
+            err instanceof ApiError
+              ? err.message
+              : "Unable to connect terminal. Verify the terminal token."
+          );
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const clearInputs = useCallback(() => {
     setEmployeeCode("");

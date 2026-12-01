@@ -88,6 +88,7 @@ class EmployeeCredential(UUIDMixin, TimestampMixin, TenantMixin, Base):
         nullable=False,
     )
     pin_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    password_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     rfid_uid_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     qr_token_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     failed_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

@@ -8,10 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import get_db
-from app.core.exceptions import ForbiddenError, UnauthorizedError
+from app.core.exceptions import AppException, ForbiddenError, UnauthorizedError
 from app.core.security import decode_token, hash_token
 from app.models.attendance import AttendanceTerminal
 from app.models.organization import Organization
+from app.models.platform import PlatformSettings
 from app.models.user import Role, RolePermission, User, UserRole
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -31,6 +32,18 @@ def _ensure_org_active(db: Session, organization_id: uuid.UUID) -> None:
     org = db.get(Organization, organization_id)
     if not org or org.status != "active":
         raise ForbiddenError("Organization account is suspended or inactive")
+
+
+def ensure_not_in_maintenance(db: Session) -> None:
+    in_maintenance = db.execute(
+        select(PlatformSettings.maintenance_mode).limit(1)
+    ).scalar_one_or_none()
+    if in_maintenance:
+        raise AppException(
+            "Platform is currently in maintenance mode. Please try again later.",
+            status_code=503,
+            code="maintenance_mode",
+        )
 
 
 def get_current_auth(
@@ -66,6 +79,17 @@ def get_current_auth(
     if not user or not user.is_active:
         raise UnauthorizedError("User account is inactive or does not exist")
 
+    token_tv = payload.get("tv")
+    if (
+        not isinstance(token_tv, int)
+        or isinstance(token_tv, bool)
+        or token_tv != user.token_version
+    ):
+        raise UnauthorizedError("Authentication token has been revoked")
+
+    if not user.is_platform_admin:
+        ensure_not_in_maintenance(db)
+
     # Verify organization is active for non-platform users
     if user.organization_id is not None:
         _ensure_org_active(db, user.organization_id)
@@ -94,6 +118,15 @@ def get_current_auth(
         is_platform_admin=user.is_platform_admin,
         assigned_department_ids=dept_ids,
     )
+
+
+def get_optional_current_auth(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> Optional[AuthContext]:
+    if credentials is None or not credentials.credentials:
+        return None
+    return get_current_auth(credentials=credentials, db=db)
 
 
 def require_platform_admin(
@@ -150,6 +183,7 @@ def get_authenticated_terminal(
     if not terminal or not terminal.is_active:
         raise UnauthorizedError("Terminal is unauthorized or deactivated")
 
+    ensure_not_in_maintenance(db)
     _ensure_org_active(db, terminal.organization_id)
 
     return terminal

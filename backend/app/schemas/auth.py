@@ -13,6 +13,10 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str = Field(min_length=10)
 
 
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = Field(default=None, min_length=10)
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1)
     new_password: str = Field(min_length=8, max_length=128)

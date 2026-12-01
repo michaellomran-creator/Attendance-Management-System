@@ -4,11 +4,16 @@ from typing import Any, Dict
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1.router import api_router
 from app.core.config import Settings, settings
 from app.core.database import SessionLocal, classify_db_exception
-from app.core.exceptions import register_exception_handlers
+from app.core.exceptions import (
+    database_unavailable_response,
+    internal_server_error_response,
+    register_exception_handlers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,20 +43,28 @@ def create_app(app_settings: Settings = settings) -> FastAPI:
         redoc_url="/redoc",
     )
 
-    application.add_middleware(
-        CORSMiddleware,
-        **resolve_cors_options(app_settings),
-    )
-
     register_exception_handlers(application)
 
+    # Register inner HTTP error/security middleware BEFORE CORSMiddleware so
+    # Starlette's insert(0) ordering places CORSMiddleware outermost, keeping
+    # Access-Control-Allow-Origin headers intact even on 500/503 responses.
     @application.middleware("http")
     async def add_security_headers(request, call_next):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except SQLAlchemyError as exc:
+            response = database_unavailable_response(exc)
+        except Exception as exc:
+            response = internal_server_error_response(exc)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return response
+
+    application.add_middleware(
+        CORSMiddleware,
+        **resolve_cors_options(app_settings),
+    )
 
     @application.get("/health", tags=["Health"])
     def health_check() -> dict:

@@ -1,6 +1,7 @@
 import csv
 from datetime import date
 import io
+import secrets
 from typing import List, Optional
 import uuid
 
@@ -27,6 +28,16 @@ def serialize_employee(db: Session, emp: Employee) -> EmployeeOut:
     dept = db.get(Department, emp.department_id) if emp.department_id else None
     pos = db.get(Position, emp.position_id) if emp.position_id else None
     loc = db.get(Location, emp.location_id) if emp.location_id else None
+    cred = (
+        db.execute(
+            select(EmployeeCredential).where(
+                EmployeeCredential.employee_id == emp.id,
+                EmployeeCredential.organization_id == emp.organization_id,
+            )
+        )
+        .scalars()
+        .first()
+    )
     return EmployeeOut(
         id=emp.id,
         organization_id=emp.organization_id,
@@ -46,6 +57,7 @@ def serialize_employee(db: Session, emp: Employee) -> EmployeeOut:
         employment_type=emp.employment_type,
         employment_start_date=emp.employment_start_date,
         employment_status=emp.employment_status,
+        has_portal_password=bool(cred and cred.password_hash),
         notes=emp.notes,
         created_at=emp.created_at,
     )
@@ -126,7 +138,7 @@ def create_employee(
         if existing_user:
             raise ConflictError("A user account with this email already exists")
 
-        raw_pw = payload.user_password or payload.pin + "Noram!2026"
+        raw_pw = payload.user_password or secrets.token_urlsafe(18)
         emp_user = User(
             organization_id=organization_id,
             email=payload.email.lower().strip(),
@@ -134,6 +146,7 @@ def create_employee(
             password_hash=hash_secret(raw_pw),
             is_platform_admin=False,
             is_active=True,
+            must_change_password=payload.user_password is None,
         )
         db.add(emp_user)
         db.flush()
@@ -165,7 +178,8 @@ def create_employee(
     cred = EmployeeCredential(
         organization_id=organization_id,
         employee_id=emp.id,
-        pin_hash=hash_secret(payload.pin),
+        pin_hash=hash_secret(payload.pin if payload.pin else f"nop:{secrets.token_urlsafe(24)}"),
+        password_hash=hash_secret(payload.password) if payload.password else None,
     )
     db.add(cred)
 

@@ -1,7 +1,11 @@
+import logging
+
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+logger = logging.getLogger(__name__)
 
 
 class AppException(Exception):
@@ -79,3 +83,45 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "code": "integrity_conflict",
             },
         )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def sqlalchemy_error_handler(
+        _: Request, exc: SQLAlchemyError
+    ) -> JSONResponse:
+        return database_unavailable_response(exc)
+
+
+def database_unavailable_response(exc: SQLAlchemyError) -> JSONResponse:
+    from app.core.database import classify_db_exception
+
+    diag = classify_db_exception(exc)
+    logger.error(
+        "Database request failed (exception=%s, nested=%s, category=%s, sqlstate=%s, os_errno=%s)",
+        diag["exception"],
+        diag["nested"],
+        diag["category"],
+        diag["sqlstate"],
+        diag["os_errno"],
+    )
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "detail": "Database service is temporarily unavailable.",
+            "code": "database_unavailable",
+        },
+    )
+
+
+def internal_server_error_response(exc: BaseException) -> JSONResponse:
+    logger.error(
+        "Unhandled server exception (exception=%s.%s)",
+        type(exc).__module__,
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "detail": "An internal server error occurred.",
+            "code": "internal_server_error",
+        },
+    )

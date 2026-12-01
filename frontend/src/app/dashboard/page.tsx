@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -16,8 +16,6 @@ import {
   CheckCircle2,
   Clock,
   Coffee,
-  LogIn,
-  LogOut,
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
@@ -57,12 +55,6 @@ interface AttendanceSession {
   net_minutes: number;
 }
 
-interface MyStatus {
-  state: "checked_out" | "working" | "on_break";
-  check_in_at: string | null;
-  break_started_at: string | null;
-}
-
 export default function DashboardPage() {
   const { user, hasPermission } = useAuth();
   const isManagerView =
@@ -71,167 +63,46 @@ export default function DashboardPage() {
 
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [sessions, setSessions] = useState<AttendanceSession[]>([]);
-  const [myStatus, setMyStatus] = useState<MyStatus | null>(null);
-  const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    if (!user) return;
-    try {
-      if (isManagerView) {
+  useEffect(() => {
+    if (!user || !isManagerView) return;
+    let cancelled = false;
+    (async () => {
+      try {
         const [m, s] = await Promise.all([
           apiFetch<DashboardMetrics>("/attendance/dashboard"),
           apiFetch<AttendanceSession[]>("/attendance/sessions?limit=25"),
         ]);
-        setMetrics(m);
-        setSessions(s);
-      } else {
-        const [st, s] = await Promise.all([
-          apiFetch<MyStatus>("/attendance/my/status"),
-          apiFetch<AttendanceSession[]>("/attendance/sessions?limit=15"),
-        ]);
-        setMyStatus(st);
-        setSessions(s);
+        if (!cancelled) {
+          setMetrics(m);
+          setSessions(s);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load dashboard");
+        }
       }
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to load dashboard");
-    }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [user, isManagerView]);
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  const handleEmployeeAction = async (
-    endpoint:
-      | "/attendance/my/check-in"
-      | "/attendance/my/check-out"
-      | "/attendance/my/break/start"
-      | "/attendance/my/break/end"
-  ) => {
-    setError(null);
-    setActionMessage(null);
-    try {
-      await apiFetch(endpoint, { method: "POST" });
-      setActionMessage("Attendance action recorded.");
-      await loadData();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Action failed");
-    }
-  };
 
   if (!isManagerView) {
     return (
       <AppShell
-        title="My Attendance"
-        subtitle="Record your daily attendance and view your recent sessions"
+        title="Administrative Portal"
+        subtitle="Workforce attendance overview requires supervisor or administrator permissions"
       >
-        {error && (
-          <div className="mb-4 p-3 rounded bg-red-50 border border-red-200 text-xs text-red-800">
-            {error}
-          </div>
-        )}
-        {actionMessage && (
-          <div className="mb-4 p-3 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-            {actionMessage}
-          </div>
-        )}
-
-        <div className="bg-white rounded-lg border border-[#D5CDBD] p-6 mb-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="text-xs font-medium text-[#546A6B] uppercase tracking-wider">
-                Current Status
-              </div>
-              <div className="mt-2">
-                <StatusBadge status={myStatus?.state || "checked_out"} />
-              </div>
-              {myStatus?.check_in_at && (
-                <div className="text-xs text-[#546A6B] mt-2">
-                  Checked in at {new Date(myStatus.check_in_at).toLocaleTimeString()}
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap gap-3">
-              {myStatus?.state === "checked_out" && (
-                <button
-                  onClick={() => handleEmployeeAction("/attendance/my/check-in")}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-[#FFD400] text-[#0F3D3E] font-semibold text-sm hover:bg-[#E6BF00]"
-                >
-                  <LogIn className="w-4 h-4" /> Check In
-                </button>
-              )}
-              {myStatus?.state === "working" && (
-                <>
-                  <button
-                    onClick={() => handleEmployeeAction("/attendance/my/break/start")}
-                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#F4F1EA] text-[#0F3D3E] border border-[#C9C0B1] font-medium text-sm hover:bg-[#E6E0D4]"
-                  >
-                    <Coffee className="w-4 h-4" /> Start Break
-                  </button>
-                  <button
-                    onClick={() => handleEmployeeAction("/attendance/my/check-out")}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-[#0F3D3E] text-white font-semibold text-sm hover:bg-[#165254]"
-                  >
-                    <LogOut className="w-4 h-4 text-[#FFD400]" /> Check Out
-                  </button>
-                </>
-              )}
-              {myStatus?.state === "on_break" && (
-                <button
-                  onClick={() => handleEmployeeAction("/attendance/my/break/end")}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-[#FFD400] text-[#0F3D3E] font-semibold text-sm hover:bg-[#E6BF00]"
-                >
-                  <Coffee className="w-4 h-4" /> End Break
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="bg-white rounded-lg border border-[#D5CDBD] overflow-hidden">
-          <div className="px-6 py-4 border-b border-[#D5CDBD]">
-            <h2 className="text-sm font-semibold text-[#0F3D3E]">Recent Attendance History</h2>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-[#F4F1EA] text-[#0F3D3E] text-xs uppercase">
-                <tr>
-                  <th className="text-left px-6 py-3">Date</th>
-                  <th className="text-left px-6 py-3">Shift</th>
-                  <th className="text-left px-6 py-3">Check In</th>
-                  <th className="text-left px-6 py-3">Check Out</th>
-                  <th className="text-left px-6 py-3">Net Hours</th>
-                  <th className="text-left px-6 py-3">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#EAE5DC]">
-                {sessions.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-6 py-8 text-center text-xs text-[#546A6B]">
-                      No attendance records found.
-                    </td>
-                  </tr>
-                ) : (
-                  sessions.map((s) => (
-                    <tr key={s.id}>
-                      <td className="px-6 py-3 font-medium">{s.work_date}</td>
-                      <td className="px-6 py-3 text-[#546A6B]">{s.shift_name || "Default"}</td>
-                      <td className="px-6 py-3">{new Date(s.check_in_at).toLocaleTimeString()}</td>
-                      <td className="px-6 py-3">
-                        {s.check_out_at ? new Date(s.check_out_at).toLocaleTimeString() : "—"}
-                      </td>
-                      <td className="px-6 py-3">{(s.net_minutes / 60).toFixed(2)}h</td>
-                      <td className="px-6 py-3">
-                        <StatusBadge status={s.status} />
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+        <div className="bg-white rounded-lg border border-[#D5CDBD] p-6 max-w-2xl">
+          <h2 className="text-sm font-semibold text-[#0F3D3E]">
+            Self-Service Attendance Is Disabled
+          </h2>
+          <p className="text-xs text-[#546A6B] mt-2 leading-relaxed">
+            Employees cannot check in, check out, or record attendance from personal devices or this dashboard.
+            Daily check-in and check-out must be submitted on an authorized organization attendance terminal.
+          </p>
         </div>
       </AppShell>
     );

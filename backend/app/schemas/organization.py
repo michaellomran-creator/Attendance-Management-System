@@ -1,7 +1,19 @@
 from datetime import datetime
 from typing import List, Optional
 import uuid
-from pydantic import BaseModel, EmailStr, Field
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+
+def _validate_timezone(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    try:
+        ZoneInfo(cleaned)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Invalid timezone: {cleaned}") from exc
+    return cleaned
 
 
 class OrganizationProfileUpdate(BaseModel):
@@ -12,6 +24,27 @@ class OrganizationProfileUpdate(BaseModel):
     country: Optional[str] = None
     timezone: Optional[str] = None
     address: Optional[str] = None
+
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone(v)
+
+
+class OrganizationProfileOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    slug: str
+    organization_type: str
+    contact_person: str
+    business_email: str
+    phone_number: str
+    country: str
+    timezone: str
+    address: Optional[str] = None
+    status: str
+
+    model_config = {"from_attributes": True}
 
 
 class OrganizationSettingsUpdate(BaseModel):
@@ -82,6 +115,11 @@ class LocationCreate(BaseModel):
     address: Optional[str] = None
     timezone: Optional[str] = None
 
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone(v)
+
 
 class LocationUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=2, max_length=150)
@@ -89,6 +127,11 @@ class LocationUpdate(BaseModel):
     address: Optional[str] = None
     timezone: Optional[str] = None
     is_active: Optional[bool] = None
+
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone(v)
 
 
 class LocationOut(BaseModel):
@@ -108,6 +151,13 @@ class PositionCreate(BaseModel):
     title: str = Field(min_length=2, max_length=120)
     department_id: Optional[uuid.UUID] = None
     description: Optional[str] = None
+
+
+class PositionUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    department_id: Optional[uuid.UUID] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class PositionOut(BaseModel):

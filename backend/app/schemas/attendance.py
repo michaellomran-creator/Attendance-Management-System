@@ -57,6 +57,32 @@ class TerminalPunchResponse(BaseModel):
     net_minutes: int = 0
 
 
+class PortalShiftOptionOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    shift_type: str
+    start_time: str
+    end_time: str
+    crosses_midnight: bool
+
+
+class PortalContextOut(BaseModel):
+    organization_name: str
+    organization_slug: str
+    organization_timezone: str
+    terminal_name: str
+    location_name: Optional[str] = None
+    shifts: List[PortalShiftOptionOut]
+    server_time_utc: datetime
+
+
+class PortalAttendanceRequest(BaseModel):
+    organization_slug: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    shift_id: uuid.UUID
+    employee_code: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
 class AttendanceSessionOut(BaseModel):
     id: uuid.UUID
     organization_id: uuid.UUID

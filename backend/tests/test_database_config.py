@@ -173,3 +173,119 @@ def test_health_check_logs_safe_structured_diagnostics_and_hides_secrets(
     ):
         assert sensitive not in full_log
         assert sensitive not in res.text
+
+
+def test_production_settings_reject_localhost_db_and_dev_or_weak_secret_key(
+    monkeypatch,
+) -> None:
+    import pytest
+    from app.core.config import DEV_DEFAULT_SECRET_KEY
+
+    valid_db = "postgresql+psycopg://neon_u:neon_p@ep-prod.neon.tech/neondb?sslmode=require"
+    valid_secret = "a-strong-production-secret-key-at-least-32-bytes"
+
+    # Localhost DB rejected in production
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            SECRET_KEY=valid_secret,
+        )
+
+    # Default dev SECRET_KEY rejected in production without exposing value
+    with pytest.raises(ValueError, match="SECRET_KEY") as exc_secret:
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            DATABASE_URL=valid_db,
+            SECRET_KEY=DEV_DEFAULT_SECRET_KEY,
+        )
+    assert DEV_DEFAULT_SECRET_KEY not in str(exc_secret.value)
+
+    # Short SECRET_KEY rejected when VERCEL_ENV=production even if APP_ENV unset
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    with pytest.raises(ValueError, match="SECRET_KEY"):
+        Settings(
+            _env_file=None,
+            DATABASE_URL=valid_db,
+            SECRET_KEY="too-short",
+        )
+    monkeypatch.delenv("VERCEL_ENV", raising=False)
+
+    prod_ok = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        DATABASE_URL=valid_db,
+        SECRET_KEY=valid_secret,
+    )
+    assert prod_ok.is_production is True
+
+
+def test_db_and_unhandled_errors_preserve_cors_headers_and_hide_secrets(
+    caplog,
+) -> None:
+    from app.core.database import get_db
+
+    def broken_db():
+        raise OperationalError(
+            "SELECT 1",
+            {},
+            FakeDbapiError(
+                'password authentication failed for "secret_user" at postgresql://secret_user:pw@ep-x.neon.tech/db',
+                sqlstate="28P01",
+            ),
+        )
+
+    app.dependency_overrides[get_db] = broken_db
+    try:
+        with caplog.at_level(logging.ERROR, logger="app.core.exceptions"):
+            with TestClient(app, raise_server_exceptions=False) as client:
+                res = client.post(
+                    "/api/v1/auth/login",
+                    headers={"Origin": "https://staff-attendance-brown.vercel.app"},
+                    json={"email": "admin@example.com", "password": "Password123!"},
+                )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert res.status_code == 503
+    assert res.json() == {
+        "detail": "Database service is temporarily unavailable.",
+        "code": "database_unavailable",
+    }
+    assert (
+        res.headers.get("access-control-allow-origin")
+        == "https://staff-attendance-brown.vercel.app"
+    )
+    assert res.headers.get("access-control-allow-credentials") == "true"
+
+    full_log = "\n".join(r.getMessage() for r in caplog.records)
+    assert "category=authentication_failed" in full_log
+    assert "secret_user" not in full_log
+    assert "ep-x.neon.tech" not in full_log
+    assert "secret_user" not in res.text
+
+    def crash_db():
+        raise RuntimeError("unexpected-internal-failure-secret")
+
+    app.dependency_overrides[get_db] = crash_db
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            res2 = client.post(
+                "/api/v1/auth/login",
+                headers={"Origin": "https://staff-attendance-brown.vercel.app"},
+                json={"email": "admin@example.com", "password": "Password123!"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert res2.status_code == 500
+    assert res2.json() == {
+        "detail": "An internal server error occurred.",
+        "code": "internal_server_error",
+    }
+    assert (
+        res2.headers.get("access-control-allow-origin")
+        == "https://staff-attendance-brown.vercel.app"
+    )
+    assert "unexpected-internal-failure-secret" not in res2.text

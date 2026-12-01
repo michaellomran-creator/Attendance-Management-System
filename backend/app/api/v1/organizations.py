@@ -32,53 +32,45 @@ from app.schemas.organization import (
     OrgUserCreate,
     OrgUserOut,
     OrgUserUpdate,
+    OrganizationProfileOut,
     OrganizationProfileUpdate,
     OrganizationSettingsOut,
     OrganizationSettingsUpdate,
     PositionCreate,
     PositionOut,
+    PositionUpdate,
 )
 from app.schemas.platform import AuditLogOut
 from app.services.audit_service import record_audit_log
+from app.services.auth_service import revoke_user_refresh_tokens
 from app.services.rbac_service import get_org_role_by_code
 
 router = APIRouter(prefix="/organizations", tags=["Organization & Structure"])
 
 
-@router.get("/profile")
+@router.get("/profile", response_model=OrganizationProfileOut)
 def get_organization_profile(
     auth: AuthContext = Depends(require_org_member),
     db: Session = Depends(get_db),
-) -> dict:
+) -> OrganizationProfileOut:
     org = db.get(Organization, auth.organization_id)
     if not org:
         raise NotFoundError("Organization not found")
-    return {
-        "id": org.id,
-        "name": org.name,
-        "slug": org.slug,
-        "organization_type": org.organization_type,
-        "contact_person": org.contact_person,
-        "business_email": org.business_email,
-        "phone_number": org.phone_number,
-        "country": org.country,
-        "timezone": org.timezone,
-        "address": org.address,
-        "status": org.status,
-    }
+    return OrganizationProfileOut.model_validate(org)
 
 
-@router.patch("/profile")
+@router.patch("/profile", response_model=OrganizationProfileOut)
 def update_organization_profile(
     payload: OrganizationProfileUpdate,
     auth: AuthContext = Depends(require_permissions("org:manage_settings")),
     db: Session = Depends(get_db),
-) -> dict:
+) -> OrganizationProfileOut:
     org = db.get(Organization, auth.organization_id)
     if not org:
         raise NotFoundError("Organization not found")
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        setattr(org, field, val)
+    data = payload.model_dump(exclude_unset=True)
+    for field, val in data.items():
+        setattr(org, field, val.strip() if isinstance(val, str) else val)
     record_audit_log(
         db,
         action="organization.profile_updated",
@@ -87,17 +79,11 @@ def update_organization_profile(
         organization_id=org.id,
         actor_user_id=auth.user.id,
         actor_email=auth.user.email,
+        metadata={"updated_fields": list(data.keys())},
     )
     db.commit()
     db.refresh(org)
-    return {
-        "id": org.id,
-        "name": org.name,
-        "timezone": org.timezone,
-        "contact_person": org.contact_person,
-        "business_email": org.business_email,
-        "phone_number": org.phone_number,
-    }
+    return OrganizationProfileOut.model_validate(org)
 
 
 @router.get("/settings", response_model=OrganizationSettingsOut)
@@ -162,7 +148,7 @@ def update_org_settings(
 # --- Departments ---
 @router.get("/departments", response_model=List[DepartmentOut])
 def list_departments(
-    auth: AuthContext = Depends(require_org_member),
+    auth: AuthContext = Depends(require_permissions("dept:view", "dept:manage")),
     db: Session = Depends(get_db),
 ) -> List[DepartmentOut]:
     rows = (
@@ -199,6 +185,17 @@ def create_department(
         manager_user_id=payload.manager_user_id,
     )
     db.add(dept)
+    db.flush()
+    record_audit_log(
+        db,
+        action="department.created",
+        entity_type="department",
+        entity_id=str(dept.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"name": dept.name},
+    )
     db.commit()
     db.refresh(dept)
     return DepartmentOut.model_validate(dept)
@@ -220,7 +217,17 @@ def update_department(
         if not mgr or mgr.organization_id != auth.organization_id:
             raise NotFoundError("Selected manager does not belong to this organization")
     for field, val in data.items():
-        setattr(dept, field, val)
+        setattr(dept, field, val.strip() if isinstance(val, str) else val)
+    record_audit_log(
+        db,
+        action="department.updated",
+        entity_type="department",
+        entity_id=str(dept.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"updated_fields": list(data.keys())},
+    )
     db.commit()
     db.refresh(dept)
     return DepartmentOut.model_validate(dept)
@@ -262,6 +269,17 @@ def create_location(
         timezone=payload.timezone,
     )
     db.add(loc)
+    db.flush()
+    record_audit_log(
+        db,
+        action="location.created",
+        entity_type="location",
+        entity_id=str(loc.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"name": loc.name},
+    )
     db.commit()
     db.refresh(loc)
     return LocationOut.model_validate(loc)
@@ -277,8 +295,19 @@ def update_location(
     loc = db.get(Location, location_id)
     if not loc or loc.organization_id != auth.organization_id:
         raise NotFoundError("Location not found")
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        setattr(loc, field, val)
+    data = payload.model_dump(exclude_unset=True)
+    for field, val in data.items():
+        setattr(loc, field, val.strip() if isinstance(val, str) else val)
+    record_audit_log(
+        db,
+        action="location.updated",
+        entity_type="location",
+        entity_id=str(loc.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"updated_fields": list(data.keys())},
+    )
     db.commit()
     db.refresh(loc)
     return LocationOut.model_validate(loc)
@@ -323,6 +352,49 @@ def create_position(
         description=payload.description,
     )
     db.add(pos)
+    db.flush()
+    record_audit_log(
+        db,
+        action="position.created",
+        entity_type="position",
+        entity_id=str(pos.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"title": pos.title},
+    )
+    db.commit()
+    db.refresh(pos)
+    return PositionOut.model_validate(pos)
+
+
+@router.patch("/positions/{position_id}", response_model=PositionOut)
+def update_position(
+    position_id: uuid.UUID,
+    payload: PositionUpdate,
+    auth: AuthContext = Depends(require_permissions("position:manage")),
+    db: Session = Depends(get_db),
+) -> PositionOut:
+    pos = db.get(Position, position_id)
+    if not pos or pos.organization_id != auth.organization_id:
+        raise NotFoundError("Position not found")
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("department_id") is not None:
+        dept = db.get(Department, data["department_id"])
+        if not dept or dept.organization_id != auth.organization_id:
+            raise NotFoundError("Selected department does not belong to this organization")
+    for field, val in data.items():
+        setattr(pos, field, val.strip() if isinstance(val, str) else val)
+    record_audit_log(
+        db,
+        action="position.updated",
+        entity_type="position",
+        entity_id=str(pos.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"updated_fields": list(data.keys())},
+    )
     db.commit()
     db.refresh(pos)
     return PositionOut.model_validate(pos)
@@ -443,6 +515,9 @@ def update_org_user(
         user.full_name = payload.full_name.strip()
     if payload.is_active is not None:
         user.is_active = payload.is_active
+        if payload.is_active is False:
+            user.token_version += 1
+            revoke_user_refresh_tokens(db, user.id)
     if payload.assigned_department_ids is not None:
         for dept_id in payload.assigned_department_ids:
             dept = db.get(Department, dept_id)

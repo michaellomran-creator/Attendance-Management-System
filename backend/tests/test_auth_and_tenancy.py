@@ -462,10 +462,19 @@ def test_cors_configured_regex_cannot_grant_arbitrary_vercel_preview_access() ->
     from app.main import create_app, resolve_cors_options
 
     for app_env in ("production", "development"):
+        extra = (
+            {
+                "DATABASE_URL": "postgresql+psycopg://u:p@db.neon.tech/prod?sslmode=require",
+                "SECRET_KEY": "prod-test-secret-key-at-least-32-chars-long-999",
+            }
+            if app_env == "production"
+            else {}
+        )
         cfg = Settings(
             _env_file=None,
             APP_ENV=app_env,
             BACKEND_CORS_ORIGIN_REGEX=r"^https://.*\.vercel\.app$",
+            **extra,
         )
         cors_opts = resolve_cors_options(cfg)
         assert cors_opts["allow_origin_regex"] is None

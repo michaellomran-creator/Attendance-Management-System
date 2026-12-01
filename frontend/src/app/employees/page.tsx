@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Download, Plus, Search, Upload, X } from "lucide-react";
+import { Download, KeyRound, Plus, Search, Upload, X } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiDownload, apiFetch } from "@/lib/api";
@@ -18,6 +18,7 @@ interface Employee {
   employment_type: string;
   employment_status: string;
   employment_start_date: string;
+  has_portal_password?: boolean;
 }
 
 interface Department {
@@ -40,7 +41,11 @@ export default function EmployeesPage() {
   const [locations, setLocations] = useState<Location[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [passwordTarget, setPasswordTarget] = useState<Employee | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState("");
+  const [resettingPassword, setResettingPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [form, setForm] = useState({
     employee_code: "",
@@ -52,6 +57,7 @@ export default function EmployeesPage() {
     location_id: "",
     employment_type: "full_time",
     employment_start_date: "",
+    password: "",
     pin: "",
     create_user_account: false,
     user_password: "",
@@ -86,12 +92,40 @@ export default function EmployeesPage() {
   }, [search, deptFilter, statusFilter]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const params = new URLSearchParams();
+        if (search.trim()) params.set("search", search.trim());
+        if (deptFilter) params.set("department_id", deptFilter);
+        if (statusFilter) params.set("employment_status", statusFilter);
+
+        const [empData, deptData, locData] = await Promise.all([
+          apiFetch<{ items: Employee[]; total: number }>(`/employees?${params.toString()}`),
+          apiFetch<Department[]>("/organizations/departments"),
+          apiFetch<Location[]>("/organizations/locations"),
+        ]);
+        if (!cancelled) {
+          setEmployees(empData.items);
+          setTotal(empData.total);
+          setDepartments(deptData);
+          setLocations(locData);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load employees");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [search, deptFilter, statusFilter]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNotice(null);
     try {
       await apiFetch("/employees", {
         method: "POST",
@@ -100,6 +134,8 @@ export default function EmployeesPage() {
           email: form.email || null,
           department_id: form.department_id || null,
           location_id: form.location_id || null,
+          password: form.password || null,
+          pin: form.pin || null,
           user_password: form.create_user_account ? form.user_password || null : null,
         }),
       });
@@ -114,6 +150,7 @@ export default function EmployeesPage() {
         location_id: "",
         employment_type: "full_time",
         employment_start_date: new Date().toISOString().slice(0, 10),
+        password: "",
         pin: "",
         create_user_account: false,
         user_password: "",
@@ -121,6 +158,30 @@ export default function EmployeesPage() {
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to register employee");
+    }
+  };
+
+  const handleSetPortalPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passwordTarget) return;
+    setError(null);
+    setNotice(null);
+    setResettingPassword(true);
+    try {
+      await apiFetch(`/employees/${passwordTarget.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ new_password: resetPasswordValue }),
+      });
+      setNotice(
+        `Attendance password updated for ${passwordTarget.first_name} ${passwordTarget.last_name} (${passwordTarget.employee_code}).`
+      );
+      setPasswordTarget(null);
+      setResetPasswordValue("");
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update employee password");
+    } finally {
+      setResettingPassword(false);
     }
   };
 
@@ -161,6 +222,11 @@ export default function EmployeesPage() {
       {error && (
         <div className="mb-4 p-3 rounded bg-red-50 border border-red-200 text-xs text-red-800">
           {error}
+        </div>
+      )}
+      {notice && (
+        <div className="mb-4 p-3 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+          {notice}
         </div>
       )}
 
@@ -231,13 +297,15 @@ export default function EmployeesPage() {
                 <th className="text-left px-5 py-3">Department</th>
                 <th className="text-left px-5 py-3">Location</th>
                 <th className="text-left px-5 py-3">Phone</th>
+                <th className="text-left px-5 py-3">Portal Access</th>
                 <th className="text-left px-5 py-3">Status</th>
+                <th className="text-right px-5 py-3">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EAE5DC]">
               {employees.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-xs text-[#546A6B]">
+                  <td colSpan={8} className="px-5 py-8 text-center text-xs text-[#546A6B]">
                     No employees found. Register an employee to get started.
                   </td>
                 </tr>
@@ -258,7 +326,31 @@ export default function EmployeesPage() {
                     </td>
                     <td className="px-5 py-3 text-[#546A6B]">{emp.phone_number}</td>
                     <td className="px-5 py-3">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${
+                          emp.has_portal_password
+                            ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                            : "bg-amber-50 text-amber-800 border border-amber-200"
+                        }`}
+                      >
+                        {emp.has_portal_password ? "Password Set" : "Password Required"}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3">
                       <StatusBadge status={emp.employment_status} />
+                    </td>
+                    <td className="px-5 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasswordTarget(emp);
+                          setResetPasswordValue("");
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#C9C0B1] bg-[#FAF9F6] text-xs font-medium text-[#0F3D3E] hover:bg-[#EAE5DC]"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        {emp.has_portal_password ? "Reset Password" : "Set Password"}
+                      </button>
                     </td>
                   </tr>
                 ))
@@ -296,18 +388,32 @@ export default function EmployeesPage() {
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#0F3D3E] mb-1">
-                    Attendance PIN (4-12 digits) *
+                    Attendance Password (min 8 chars) *
                   </label>
                   <input
-                    required
+                    required={!form.pin}
                     type="password"
-                    pattern="[0-9]{4,12}"
-                    value={form.pin}
-                    onChange={(e) => setForm({ ...form, pin: e.target.value })}
-                    placeholder="1234"
+                    minLength={8}
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder="Min 8 characters"
                     className="w-full px-3 py-2 text-sm rounded border border-[#D5CDBD]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#0F3D3E] mb-1">
+                  Optional Terminal PIN (4-12 digits)
+                </label>
+                <input
+                  type="password"
+                  pattern="[0-9]{4,12}"
+                  value={form.pin}
+                  onChange={(e) => setForm({ ...form, pin: e.target.value })}
+                  placeholder="Optional numeric PIN"
+                  className="w-full px-3 py-2 text-sm rounded border border-[#D5CDBD]"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -531,6 +637,70 @@ export default function EmployeesPage() {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Set / Reset Attendance Password Modal */}
+      {passwordTarget && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg border border-[#D5CDBD] max-w-md w-full p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-base font-semibold text-[#0F3D3E]">
+                {passwordTarget.has_portal_password ? "Reset" : "Set"} Attendance Password
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setPasswordTarget(null);
+                  setResetPasswordValue("");
+                }}
+              >
+                <X className="w-5 h-5 text-[#546A6B]" />
+              </button>
+            </div>
+            <p className="text-xs text-[#546A6B] mb-4">
+              Employee:{" "}
+              <strong className="text-[#0F3D3E]">
+                {passwordTarget.first_name} {passwordTarget.last_name} ({passwordTarget.employee_code})
+              </strong>
+            </p>
+            <form onSubmit={handleSetPortalPassword} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-[#0F3D3E] mb-1">
+                  New Attendance Password (min 8 characters) *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  value={resetPasswordValue}
+                  onChange={(e) => setResetPasswordValue(e.target.value)}
+                  placeholder="Enter new attendance password"
+                  className="w-full px-3 py-2 text-sm rounded border border-[#D5CDBD]"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPasswordTarget(null);
+                    setResetPasswordValue("");
+                  }}
+                  className="px-4 py-2 rounded border border-[#D5CDBD] text-sm"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={resettingPassword}
+                  className="px-4 py-2 rounded bg-[#FFD400] text-[#0F3D3E] text-sm font-semibold hover:bg-[#E6BF00] disabled:opacity-60"
+                >
+                  {resettingPassword ? "Saving..." : "Save Password"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

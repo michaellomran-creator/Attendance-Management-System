@@ -14,6 +14,7 @@ from app.core.exceptions import ForbiddenError, NotFoundError
 from app.core.security import hash_secret
 from app.models.employee import Employee, EmployeeCredential
 from app.models.organization import Department
+from app.models.user import User
 from app.schemas.employee import (
     BulkImportPreviewResponse,
     EmployeeCreate,
@@ -22,6 +23,7 @@ from app.schemas.employee import (
     EmployeeUpdate,
 )
 from app.services.audit_service import record_audit_log
+from app.services.auth_service import revoke_user_refresh_tokens
 from app.services.employee_service import (
     create_employee,
     preview_csv_import,
@@ -218,7 +220,26 @@ def update_employee(
     if not emp or emp.organization_id != auth.organization_id:
         raise NotFoundError("Employee not found")
 
+    if (
+        "department_manager" in auth.roles
+        and "org_admin" not in auth.roles
+        and "hr_manager" not in auth.roles
+    ):
+        if not emp.department_id or emp.department_id not in auth.assigned_department_ids:
+            raise ForbiddenError("You are not authorized to update this employee")
+
     data = payload.model_dump(exclude_unset=True)
+    new_status = data.get("employment_status")
+    if new_status is not None and new_status != "active":
+        if (
+            "employee:deactivate" not in auth.permissions
+            and "employee:update" not in auth.permissions
+        ):
+            raise ForbiddenError("Missing required permission: employee:deactivate")
+
+    if data.get("supervisor_id") == emp.id:
+        raise ForbiddenError("An employee cannot supervise themselves")
+
     validate_employee_org_refs(
         db,
         organization_id=auth.organization_id,
@@ -227,24 +248,52 @@ def update_employee(
         location_id=data.get("location_id"),
         supervisor_id=data.get("supervisor_id"),
     )
+    if "email" in data and data["email"] is not None:
+        data["email"] = data["email"].strip().lower()
+
     new_pin = data.pop("new_pin", None)
+    new_password = data.pop("new_password", None)
     for field, val in data.items():
         setattr(emp, field, val)
 
-    if new_pin:
-        cred = (
-            db.execute(
-                select(EmployeeCredential).where(
-                    EmployeeCredential.employee_id == emp.id
-                )
+    cred = (
+        db.execute(
+            select(EmployeeCredential).where(
+                EmployeeCredential.employee_id == emp.id,
+                EmployeeCredential.organization_id == auth.organization_id,
             )
-            .scalars()
-            .first()
         )
-        if cred:
+        .scalars()
+        .first()
+    )
+
+    if new_status is not None:
+        is_now_active = new_status == "active"
+        if cred is not None:
+            cred.is_active = is_now_active
+        if emp.user_id is not None:
+            linked_user = db.get(User, emp.user_id)
+            if linked_user and linked_user.organization_id == auth.organization_id:
+                linked_user.is_active = is_now_active
+                if not is_now_active:
+                    linked_user.token_version += 1
+                    revoke_user_refresh_tokens(db, linked_user.id)
+
+    if new_pin or new_password:
+        if not cred:
+            raise NotFoundError("Employee credential record not found")
+        if new_pin:
             cred.pin_hash = hash_secret(new_pin)
-            cred.failed_attempts = 0
-            cred.locked_until = None
+        if new_password:
+            cred.password_hash = hash_secret(new_password)
+        cred.failed_attempts = 0
+        cred.locked_until = None
+
+    updated_fields = list(data.keys())
+    if new_pin:
+        updated_fields.append("pin")
+    if new_password:
+        updated_fields.append("password")
 
     record_audit_log(
         db,
@@ -254,7 +303,7 @@ def update_employee(
         organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_email=auth.user.email,
-        metadata={"updated_fields": list(data.keys()) + (["pin"] if new_pin else [])},
+        metadata={"updated_fields": updated_fields},
     )
     db.commit()
     db.refresh(emp)

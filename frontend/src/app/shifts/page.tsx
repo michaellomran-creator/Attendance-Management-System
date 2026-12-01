@@ -1,10 +1,17 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { CalendarClock, Plus } from "lucide-react";
+import { CalendarClock, CalendarDays, Plus, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+
+interface Holiday {
+  id: string;
+  name: string;
+  holiday_date: string;
+  is_paid: boolean;
+}
 
 interface Shift {
   id: string;
@@ -44,6 +51,7 @@ export default function ShiftsPage() {
 
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [assignments, setAssignments] = useState<ShiftAssignment[]>([]);
+  const [holidays, setHolidays] = useState<Holiday[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -65,21 +73,22 @@ export default function ShiftsPage() {
     effective_from: "",
   });
 
-  useEffect(() => {
-    setAssignForm((prev) => ({
-      ...prev,
-      effective_from: prev.effective_from || new Date().toISOString().slice(0, 10),
-    }));
-  }, []);
+  const [holidayForm, setHolidayForm] = useState({
+    name: "",
+    holiday_date: "",
+    is_paid: true,
+  });
 
   const loadData = useCallback(async () => {
     try {
-      const [s, a] = await Promise.all([
+      const [s, a, h] = await Promise.all([
         apiFetch<Shift[]>("/shifts"),
         apiFetch<ShiftAssignment[]>("/shifts/assignments"),
+        apiFetch<Holiday[]>("/shifts/holidays"),
       ]);
       setShifts(s);
       setAssignments(a);
+      setHolidays(h);
       if (canManage) {
         const [empData, deptData] = await Promise.all([
           apiFetch<{ items: Employee[] }>("/employees?page_size=200"),
@@ -94,8 +103,42 @@ export default function ShiftsPage() {
   }, [canManage]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const [s, a, h] = await Promise.all([
+          apiFetch<Shift[]>("/shifts"),
+          apiFetch<ShiftAssignment[]>("/shifts/assignments"),
+          apiFetch<Holiday[]>("/shifts/holidays"),
+        ]);
+        const [empData, deptData] = canManage
+          ? await Promise.all([
+              apiFetch<{ items: Employee[] }>("/employees?page_size=200"),
+              apiFetch<Department[]>("/organizations/departments"),
+            ])
+          : [{ items: [] }, []];
+        if (!cancelled) {
+          setShifts(s);
+          setAssignments(a);
+          setHolidays(h);
+          setEmployees(empData.items);
+          setDepartments(deptData);
+          setAssignForm((prev) =>
+            prev.effective_from
+              ? prev
+              : { ...prev, effective_from: new Date().toISOString().slice(0, 10) }
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load shifts");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [canManage]);
 
   const handleCreateShift = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -132,6 +175,31 @@ export default function ShiftsPage() {
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to assign shift");
+    }
+  };
+
+  const handleAddHoliday = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiFetch("/shifts/holidays", {
+        method: "POST",
+        body: JSON.stringify(holidayForm),
+      });
+      setHolidayForm({ name: "", holiday_date: "", is_paid: true });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to add holiday");
+    }
+  };
+
+  const handleDeleteHoliday = async (holidayId: string) => {
+    setError(null);
+    try {
+      await apiFetch(`/shifts/holidays/${holidayId}`, { method: "DELETE" });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to delete holiday");
     }
   };
 
@@ -336,7 +404,7 @@ export default function ShiftsPage() {
       </div>
 
       {/* Assignments Table */}
-      <div className="bg-white rounded-lg border border-[#D5CDBD] overflow-hidden">
+      <div className="bg-white rounded-lg border border-[#D5CDBD] overflow-hidden mb-6">
         <div className="px-5 py-3 border-b border-[#D5CDBD] font-semibold text-sm text-[#0F3D3E]">
           Shift Assignments
         </div>
@@ -360,6 +428,92 @@ export default function ShiftsPage() {
                 <td className="px-5 py-3">{a.effective_to || "Ongoing"}</td>
               </tr>
             ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Organization Holidays */}
+      <div className="bg-white rounded-lg border border-[#D5CDBD] p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-[#0F3D3E] flex items-center gap-2">
+          <CalendarDays className="w-4 h-4" /> Organization Holidays
+        </h2>
+
+        {canManage && (
+          <form onSubmit={handleAddHoliday} className="grid sm:grid-cols-12 gap-3 items-center">
+            <input
+              required
+              placeholder="Holiday Name (e.g. Ethiopian New Year)"
+              value={holidayForm.name}
+              onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })}
+              className="sm:col-span-5 px-3 py-2 text-sm rounded border border-[#D5CDBD]"
+            />
+            <input
+              type="date"
+              required
+              value={holidayForm.holiday_date}
+              onChange={(e) =>
+                setHolidayForm({ ...holidayForm, holiday_date: e.target.value })
+              }
+              className="sm:col-span-3 px-3 py-2 text-sm rounded border border-[#D5CDBD]"
+            />
+            <label className="sm:col-span-2 inline-flex items-center gap-2 text-xs text-[#0F3D3E]">
+              <input
+                type="checkbox"
+                checked={holidayForm.is_paid}
+                onChange={(e) =>
+                  setHolidayForm({ ...holidayForm, is_paid: e.target.checked })
+                }
+              />
+              Paid Holiday
+            </label>
+            <button
+              type="submit"
+              className="sm:col-span-2 px-4 py-2 rounded bg-[#FFD400] text-[#0F3D3E] text-sm font-semibold hover:bg-[#E6BF00]"
+            >
+              Add Holiday
+            </button>
+          </form>
+        )}
+
+        <table className="w-full text-sm">
+          <thead className="bg-[#F4F1EA] text-xs uppercase text-[#0F3D3E]">
+            <tr>
+              <th className="text-left px-4 py-2">Date</th>
+              <th className="text-left px-4 py-2">Holiday</th>
+              <th className="text-left px-4 py-2">Paid</th>
+              {canManage && <th className="text-right px-4 py-2">Action</th>}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#EAE5DC]">
+            {holidays.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={canManage ? 4 : 3}
+                  className="px-4 py-4 text-center text-xs text-[#546A6B]"
+                >
+                  No holidays recorded yet.
+                </td>
+              </tr>
+            ) : (
+              holidays.map((h) => (
+                <tr key={h.id}>
+                  <td className="px-4 py-2.5 font-mono text-xs">{h.holiday_date}</td>
+                  <td className="px-4 py-2.5 font-medium">{h.name}</td>
+                  <td className="px-4 py-2.5 text-xs">{h.is_paid ? "Paid" : "Unpaid"}</td>
+                  {canManage && (
+                    <td className="px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteHoliday(h.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-200 text-red-700 text-xs hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Remove
+                      </button>
+                    </td>
+                  )}
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>

@@ -30,7 +30,6 @@ ALL_PERMISSIONS: List[tuple[str, str, str]] = [
     ("attendance:view_all", "View All Organization Attendance", "attendance"),
     ("attendance:view_department", "View Department Attendance", "attendance"),
     ("attendance:view_own", "View Own Attendance", "attendance"),
-    ("attendance:record_own", "Record Own Attendance", "attendance"),
     ("attendance:correct_approve", "Approve Attendance Corrections", "attendance"),
     ("attendance:correct_request", "Submit Attendance Corrections", "attendance"),
     # Leave
@@ -77,7 +76,6 @@ ROLE_PERMISSION_MAP: Dict[str, List[str]] = {
     ],
     "employee": [
         "attendance:view_own",
-        "attendance:record_own",
         "shift:view",
         "leave:request",
         "attendance:correct_request",

@@ -191,13 +191,29 @@ def generate_monthly_report(
     return results
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection in exported string cells."""
+    if isinstance(value, str) and value:
+        stripped = value.lstrip()
+        if value[0] in _FORMULA_PREFIXES or (stripped and stripped[0] in _FORMULA_PREFIXES):
+            return "'" + value
+    return value
+
+
 def export_rows_to_csv(rows: List[Dict[str, Any]]) -> bytes:
     output = io.StringIO()
     if not rows:
         return b""
-    writer = csv.DictWriter(output, fieldnames=list(rows[0].keys()))
+    headers = list(rows[0].keys())
+    writer = csv.DictWriter(output, fieldnames=headers)
     writer.writeheader()
-    writer.writerows(rows)
+    for row in rows:
+        writer.writerow(
+            {k: _sanitize_spreadsheet_cell(row.get(k)) for k in headers}
+        )
     return output.getvalue().encode("utf-8-sig")
 
 
@@ -209,7 +225,7 @@ def export_rows_to_excel(rows: List[Dict[str, Any]], sheet_title: str = "Report"
         headers = list(rows[0].keys())
         ws.append(headers)
         for row in rows:
-            ws.append([row.get(h) for h in headers])
+            ws.append([_sanitize_spreadsheet_cell(row.get(h)) for h in headers])
     stream = io.BytesIO()
     wb.save(stream)
     return stream.getvalue()

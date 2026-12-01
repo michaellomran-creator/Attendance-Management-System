@@ -30,7 +30,14 @@ router = APIRouter(prefix="/corrections", tags=["Attendance Corrections"])
 @router.get("", response_model=List[CorrectionRequestOut])
 def list_correction_requests(
     status_filter: Optional[str] = Query(default=None, alias="status"),
-    auth: AuthContext = Depends(require_org_member),
+    auth: AuthContext = Depends(
+        require_permissions(
+            "attendance:correct_approve",
+            "attendance:correct_request",
+            "attendance:view_all",
+            "attendance:view_department",
+        )
+    ),
     db: Session = Depends(get_db),
 ) -> List[CorrectionRequestOut]:
     query = select(AttendanceCorrectionRequest).where(
@@ -129,6 +136,10 @@ def submit_correction_request(
     )
     if not emp:
         raise NotFoundError("No employee profile linked to your user account")
+    if emp.employment_status != "active":
+        raise ForbiddenError(
+            f"Employee status is '{emp.employment_status}' and cannot submit correction requests"
+        )
 
     snapshot = {}
     if payload.session_id:
@@ -193,10 +204,9 @@ def review_correction_request(
         raise ConflictError("Correction request has already been reviewed")
 
     emp = db.get(Employee, req.employee_id)
-    if (
-        "attendance:view_all" not in auth.permissions
-        and "department_manager" in auth.roles
-    ):
+    if emp and emp.user_id == auth.user.id:
+        raise ForbiddenError("You cannot approve or reject your own correction request")
+    if "attendance:view_all" not in auth.permissions:
         if not emp or not emp.department_id or emp.department_id not in auth.assigned_department_ids:
             raise ForbiddenError("Not authorized to review corrections for this department")
 

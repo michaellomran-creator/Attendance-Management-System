@@ -57,8 +57,32 @@ export default function LeavePage() {
   }, [form.leave_type_id]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const [t, r] = await Promise.all([
+          apiFetch<LeaveType[]>("/leave/types"),
+          apiFetch<LeaveRequest[]>("/leave/requests"),
+        ]);
+        if (!cancelled) {
+          setTypes(t);
+          setRequests(r);
+          if (t.length > 0) {
+            setForm((prev) =>
+              prev.leave_type_id ? prev : { ...prev, leave_type_id: t[0].id }
+            );
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load leave requests");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

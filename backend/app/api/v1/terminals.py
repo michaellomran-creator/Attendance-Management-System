@@ -170,6 +170,85 @@ def toggle_terminal_status(
     )
 
 
+@router.post("/{terminal_id}/revoke", response_model=TerminalOut)
+def revoke_terminal(
+    terminal_id: uuid.UUID,
+    auth: AuthContext = Depends(require_permissions("org:manage_terminals")),
+    db: Session = Depends(get_db),
+) -> TerminalOut:
+    terminal = db.get(AttendanceTerminal, terminal_id)
+    if not terminal or terminal.organization_id != auth.organization_id:
+        raise NotFoundError("Terminal not found")
+
+    terminal.is_active = False
+    # Rotate to an unreturned token hash so previously issued tokens are permanently invalid
+    terminal.token_hash = hash_token(generate_terminal_token())
+    record_audit_log(
+        db,
+        action="terminal.revoked",
+        entity_type="attendance_terminal",
+        entity_id=str(terminal.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"device_identifier": terminal.device_identifier},
+    )
+    db.commit()
+    db.refresh(terminal)
+    loc = db.get(Location, terminal.location_id) if terminal.location_id else None
+    return TerminalOut(
+        id=terminal.id,
+        organization_id=terminal.organization_id,
+        name=terminal.name,
+        device_identifier=terminal.device_identifier,
+        location_id=terminal.location_id,
+        location_name=loc.name if loc else None,
+        is_active=terminal.is_active,
+        last_seen_at=terminal.last_seen_at,
+        created_at=terminal.created_at,
+    )
+
+
+@router.post("/{terminal_id}/rotate-token", response_model=TerminalCreatedResponse)
+def rotate_terminal_token(
+    terminal_id: uuid.UUID,
+    auth: AuthContext = Depends(require_permissions("org:manage_terminals")),
+    db: Session = Depends(get_db),
+) -> TerminalCreatedResponse:
+    terminal = db.get(AttendanceTerminal, terminal_id)
+    if not terminal or terminal.organization_id != auth.organization_id:
+        raise NotFoundError("Terminal not found")
+
+    raw_token = generate_terminal_token()
+    terminal.token_hash = hash_token(raw_token)
+    terminal.is_active = True
+    record_audit_log(
+        db,
+        action="terminal.token_rotated",
+        entity_type="attendance_terminal",
+        entity_id=str(terminal.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"device_identifier": terminal.device_identifier},
+    )
+    db.commit()
+    db.refresh(terminal)
+    loc = db.get(Location, terminal.location_id) if terminal.location_id else None
+    return TerminalCreatedResponse(
+        id=terminal.id,
+        organization_id=terminal.organization_id,
+        name=terminal.name,
+        device_identifier=terminal.device_identifier,
+        location_id=terminal.location_id,
+        location_name=loc.name if loc else None,
+        is_active=terminal.is_active,
+        last_seen_at=terminal.last_seen_at,
+        created_at=terminal.created_at,
+        terminal_token=raw_token,
+    )
+
+
 # --- Kiosk Terminal Endpoints (Authenticated via X-Terminal-Token) ---
 @router.get("/kiosk/info", response_model=TerminalInfoOut)
 def kiosk_info(

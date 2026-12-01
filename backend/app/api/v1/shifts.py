@@ -31,7 +31,7 @@ router = APIRouter(prefix="/shifts", tags=["Shifts & Schedules"])
 
 @router.get("", response_model=List[ShiftOut])
 def list_shifts(
-    auth: AuthContext = Depends(require_org_member),
+    auth: AuthContext = Depends(require_permissions("shift:view", "shift:manage", "shift:assign")),
     db: Session = Depends(get_db),
 ) -> List[ShiftOut]:
     rows = (
@@ -139,23 +139,62 @@ def update_shift(
 
 @router.get("/assignments", response_model=List[ShiftAssignmentOut])
 def list_shift_assignments(
-    auth: AuthContext = Depends(require_org_member),
+    auth: AuthContext = Depends(require_permissions("shift:view", "shift:assign", "shift:manage")),
     db: Session = Depends(get_db),
 ) -> List[ShiftAssignmentOut]:
     query = select(ShiftAssignment).where(
         ShiftAssignment.organization_id == auth.organization_id
     )
-    if "employee" in auth.roles and "org_admin" not in auth.roles and "hr_manager" not in auth.roles:
-        emp = (
-            db.execute(select(Employee).where(Employee.user_id == auth.user.id))
-            .scalars()
-            .first()
-        )
-        if emp:
-            query = query.where(
-                (ShiftAssignment.employee_id == emp.id)
-                | (ShiftAssignment.department_id == emp.department_id)
+    can_view_org_wide = (
+        "shift:manage" in auth.permissions
+        or "shift:assign" in auth.permissions
+        or "attendance:view_all" in auth.permissions
+    )
+    if not can_view_org_wide:
+        if (
+            "attendance:view_department" in auth.permissions
+            or "department_manager" in auth.roles
+        ):
+            if not auth.assigned_department_ids:
+                return []
+            dept_emp_ids = [
+                row[0]
+                for row in db.execute(
+                    select(Employee.id).where(
+                        Employee.organization_id == auth.organization_id,
+                        Employee.department_id.in_(auth.assigned_department_ids),
+                    )
+                ).all()
+            ]
+            if dept_emp_ids:
+                query = query.where(
+                    ShiftAssignment.department_id.in_(auth.assigned_department_ids)
+                    | ShiftAssignment.employee_id.in_(dept_emp_ids)
+                )
+            else:
+                query = query.where(
+                    ShiftAssignment.department_id.in_(auth.assigned_department_ids)
+                )
+        else:
+            emp = (
+                db.execute(
+                    select(Employee).where(
+                        Employee.organization_id == auth.organization_id,
+                        Employee.user_id == auth.user.id,
+                    )
+                )
+                .scalars()
+                .first()
             )
+            if not emp:
+                return []
+            if emp.department_id is not None:
+                query = query.where(
+                    (ShiftAssignment.employee_id == emp.id)
+                    | (ShiftAssignment.department_id == emp.department_id)
+                )
+            else:
+                query = query.where(ShiftAssignment.employee_id == emp.id)
 
     rows = db.execute(query.order_by(ShiftAssignment.effective_from.desc())).scalars().all()
     shifts = {
@@ -297,6 +336,40 @@ def create_holiday(
         is_paid=payload.is_paid,
     )
     db.add(h)
+    db.flush()
+    record_audit_log(
+        db,
+        action="holiday.created",
+        entity_type="holiday",
+        entity_id=str(h.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"name": h.name, "holiday_date": h.holiday_date.isoformat()},
+    )
     db.commit()
     db.refresh(h)
     return HolidayOut.model_validate(h)
+
+
+@router.delete("/holidays/{holiday_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_holiday(
+    holiday_id: uuid.UUID,
+    auth: AuthContext = Depends(require_permissions("shift:manage")),
+    db: Session = Depends(get_db),
+) -> None:
+    h = db.get(Holiday, holiday_id)
+    if not h or h.organization_id != auth.organization_id:
+        raise NotFoundError("Holiday not found")
+    record_audit_log(
+        db,
+        action="holiday.deleted",
+        entity_type="holiday",
+        entity_id=str(h.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        metadata={"name": h.name, "holiday_date": h.holiday_date.isoformat()},
+    )
+    db.delete(h)
+    db.commit()

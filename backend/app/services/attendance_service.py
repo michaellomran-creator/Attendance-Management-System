@@ -11,6 +11,7 @@ from app.core.exceptions import (
     AppException,
     ConflictError,
     ForbiddenError,
+    NotFoundError,
     TooManyRequestsError,
     UnauthorizedError,
 )
@@ -23,9 +24,14 @@ from app.models.attendance import (
     BreakRecord,
 )
 from app.models.employee import Employee, EmployeeCredential
-from app.models.organization import Organization, OrganizationSettings
+from app.models.organization import Location, Organization, OrganizationSettings
 from app.models.shift import Shift, ShiftAssignment, ShiftPolicy
-from app.schemas.attendance import TerminalPunchResponse
+from app.schemas.attendance import (
+    PortalAttendanceRequest,
+    PortalContextOut,
+    PortalShiftOptionOut,
+    TerminalPunchResponse,
+)
 
 
 def _org_zone(tz_name: str) -> ZoneInfo:
@@ -104,19 +110,28 @@ def _shift_window_utc(
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
-def _verify_employee_pin(
+def _ensure_employee_active(employee: Employee) -> None:
+    if employee.employment_status != "active":
+        raise ForbiddenError(
+            f"Employee status is '{employee.employment_status}' and cannot record attendance."
+        )
+
+
+def _verify_employee_secret(
     db: Session,
     *,
     organization_id: uuid.UUID,
     employee_code: str,
-    pin: str,
+    secret: str,
+    mode: str = "pin",
 ) -> Employee:
-    rate_key = f"pin:{organization_id}:{employee_code.strip().upper()}"
+    label = "PIN" if mode == "pin" else "password"
+    rate_key = f"{mode}:{organization_id}:{employee_code.strip().upper()}"
     if not rate_limiter.check_and_record(
         rate_key, settings.PIN_MAX_FAILED_ATTEMPTS * 2, 60
     ):
         raise TooManyRequestsError(
-            "Too many PIN attempts. Please wait before trying again."
+            f"Too many {label} attempts. Please wait before trying again."
         )
 
     employee = (
@@ -130,7 +145,7 @@ def _verify_employee_pin(
         .first()
     )
     # Generic error message so we never reveal whether an employee ID exists
-    generic_error = "Invalid employee ID or PIN"
+    generic_error = f"Invalid employee ID or {label}"
 
     if not employee:
         raise UnauthorizedError(generic_error)
@@ -149,27 +164,157 @@ def _verify_employee_pin(
     if not cred or not cred.is_active:
         raise UnauthorizedError(generic_error)
 
-    if cred.locked_until and cred.locked_until > now:
+    if cred.locked_until and _as_utc(cred.locked_until) > now:
+        lock_subject = "PIN" if mode == "pin" else "Password"
         raise TooManyRequestsError(
-            "PIN temporarily locked due to failed attempts. Contact your administrator."
+            f"{lock_subject} temporarily locked due to failed attempts. Contact your administrator."
         )
 
-    if not verify_secret(pin, cred.pin_hash):
+    stored_hash = cred.pin_hash if mode == "pin" else cred.password_hash
+    if not stored_hash or not verify_secret(secret, stored_hash):
         cred.failed_attempts += 1
         if cred.failed_attempts >= settings.PIN_MAX_FAILED_ATTEMPTS:
             cred.locked_until = now + timedelta(minutes=settings.PIN_LOCKOUT_MINUTES)
         db.commit()
         raise UnauthorizedError(generic_error)
 
-    if employee.employment_status != "active":
-        raise ForbiddenError(
-            f"Employee status is '{employee.employment_status}' and cannot record attendance."
-        )
+    _ensure_employee_active(employee)
 
     cred.failed_attempts = 0
     cred.locked_until = None
     rate_limiter.reset(rate_key)
     return employee
+
+
+def _verify_employee_pin(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    employee_code: str,
+    pin: str,
+) -> Employee:
+    return _verify_employee_secret(
+        db,
+        organization_id=organization_id,
+        employee_code=employee_code,
+        secret=pin,
+        mode="pin",
+    )
+
+
+def _resolve_terminal_organization(
+    db: Session,
+    *,
+    terminal: AttendanceTerminal,
+    requested_slug: Optional[str] = None,
+) -> Organization:
+    org = db.get(Organization, terminal.organization_id)
+    if not org:
+        raise NotFoundError("Organization not found")
+    if org.status != "active":
+        raise ForbiddenError("This organization is currently inactive or suspended.")
+    if requested_slug is not None and requested_slug.strip().lower() != org.slug:
+        raise ForbiddenError("Terminal is not authorized for the requested organization.")
+    return org
+
+
+def _effective_shift_work_date(
+    shift: Shift, tz: ZoneInfo, now: datetime
+) -> date:
+    local_now = now.astimezone(tz)
+    work_date = local_now.date()
+    if shift.crosses_midnight and local_now.time() < shift.end_time:
+        prev_date = work_date - timedelta(days=1)
+        _, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
+        if now <= prev_end_utc:
+            return prev_date
+    return work_date
+
+
+def _ensure_employee_assigned_to_shift(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    employee: Employee,
+    shift_id: uuid.UUID,
+    target_date: date,
+) -> Shift:
+    shift = db.get(Shift, shift_id)
+    if not shift or shift.organization_id != organization_id:
+        raise NotFoundError("Selected shift not found for this organization.")
+    if not shift.is_active:
+        raise ForbiddenError("Selected shift is inactive.")
+
+    owner_filter = (
+        or_(
+            ShiftAssignment.employee_id == employee.id,
+            and_(
+                ShiftAssignment.department_id == employee.department_id,
+                ShiftAssignment.employee_id.is_(None),
+            ),
+        )
+        if employee.department_id
+        else ShiftAssignment.employee_id == employee.id
+    )
+    assignment = (
+        db.execute(
+            select(ShiftAssignment).where(
+                ShiftAssignment.organization_id == organization_id,
+                ShiftAssignment.shift_id == shift.id,
+                ShiftAssignment.effective_from <= target_date,
+                or_(
+                    ShiftAssignment.effective_to.is_(None),
+                    ShiftAssignment.effective_to >= target_date,
+                ),
+                owner_filter,
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if not assignment:
+        raise ForbiddenError("You are not assigned to the selected shift.")
+    return shift
+
+
+def get_portal_context(
+    db: Session,
+    *,
+    terminal: AttendanceTerminal,
+    requested_slug: Optional[str] = None,
+) -> PortalContextOut:
+    org = _resolve_terminal_organization(
+        db, terminal=terminal, requested_slug=requested_slug
+    )
+    loc = db.get(Location, terminal.location_id) if terminal.location_id else None
+    shifts = (
+        db.execute(
+            select(Shift)
+            .where(Shift.organization_id == org.id, Shift.is_active.is_(True))
+            .order_by(Shift.start_time.asc(), Shift.name.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return PortalContextOut(
+        organization_name=org.name,
+        organization_slug=org.slug,
+        organization_timezone=org.timezone,
+        terminal_name=terminal.name,
+        location_name=loc.name if loc else None,
+        shifts=[
+            PortalShiftOptionOut(
+                id=s.id,
+                name=s.name,
+                shift_type=s.shift_type,
+                start_time=s.start_time.strftime("%H:%M"),
+                end_time=s.end_time.strftime("%H:%M"),
+                crosses_midnight=s.crosses_midnight,
+            )
+            for s in shifts
+        ],
+        server_time_utc=datetime.now(timezone.utc),
+    )
 
 
 def _upsert_daily_summary(
@@ -252,7 +397,9 @@ def perform_check_in(
     organization_id: uuid.UUID,
     employee_code: str,
     pin: Optional[str] = None,
+    password: Optional[str] = None,
     verified_employee: Optional[Employee] = None,
+    selected_shift: Optional[Shift] = None,
     terminal: Optional[AttendanceTerminal] = None,
     location_id: Optional[uuid.UUID] = None,
     source: str = "terminal_pin",
@@ -261,8 +408,15 @@ def perform_check_in(
     now = now_utc or datetime.now(timezone.utc)
     if verified_employee is not None:
         employee = verified_employee
-        if employee.employment_status != "active":
-            raise ForbiddenError("Employee is not active")
+        _ensure_employee_active(employee)
+    elif password is not None:
+        employee = _verify_employee_secret(
+            db,
+            organization_id=organization_id,
+            employee_code=employee_code,
+            secret=password,
+            mode="password",
+        )
     else:
         if not pin:
             raise UnauthorizedError("PIN is required")
@@ -301,8 +455,12 @@ def perform_check_in(
     local_now = now.astimezone(tz)
     work_date = local_now.date()
 
-    shift = resolve_employee_shift(
-        db, organization_id=organization_id, employee=employee, target_date=work_date
+    shift = (
+        selected_shift
+        if selected_shift is not None
+        else resolve_employee_shift(
+            db, organization_id=organization_id, employee=employee, target_date=work_date
+        )
     )
 
     is_late = False
@@ -387,7 +545,9 @@ def perform_check_out(
     organization_id: uuid.UUID,
     employee_code: str,
     pin: Optional[str] = None,
+    password: Optional[str] = None,
     verified_employee: Optional[Employee] = None,
+    expected_shift_id: Optional[uuid.UUID] = None,
     terminal: Optional[AttendanceTerminal] = None,
     source: str = "terminal_pin",
     now_utc: Optional[datetime] = None,
@@ -395,6 +555,15 @@ def perform_check_out(
     now = now_utc or datetime.now(timezone.utc)
     if verified_employee is not None:
         employee = verified_employee
+        _ensure_employee_active(employee)
+    elif password is not None:
+        employee = _verify_employee_secret(
+            db,
+            organization_id=organization_id,
+            employee_code=employee_code,
+            secret=password,
+            mode="password",
+        )
     else:
         if not pin:
             raise UnauthorizedError("PIN is required")
@@ -417,6 +586,8 @@ def perform_check_out(
     )
     if not open_session:
         raise ConflictError("No active check-in session found. Please check in first.")
+    if expected_shift_id is not None and open_session.shift_id != expected_shift_id:
+        raise ForbiddenError("Selected shift does not match your active check-in shift.")
 
     # Auto-close any open break on check-out
     open_break = (
@@ -578,6 +749,7 @@ def start_employee_break(
     employee: Employee,
     now_utc: Optional[datetime] = None,
 ) -> BreakRecord:
+    _ensure_employee_active(employee)
     now = now_utc or datetime.now(timezone.utc)
     org_settings = (
         db.execute(
@@ -648,6 +820,7 @@ def end_employee_break(
     employee: Employee,
     now_utc: Optional[datetime] = None,
 ) -> BreakRecord:
+    _ensure_employee_active(employee)
     now = now_utc or datetime.now(timezone.utc)
     open_break = (
         db.execute(
@@ -683,3 +856,92 @@ def end_employee_break(
     db.commit()
     db.refresh(open_break)
     return open_break
+
+
+def perform_portal_attendance(
+    db: Session,
+    *,
+    action: str,
+    payload: PortalAttendanceRequest,
+    terminal: AttendanceTerminal,
+    now_utc: Optional[datetime] = None,
+) -> TerminalPunchResponse:
+    now = now_utc or datetime.now(timezone.utc)
+    org = _resolve_terminal_organization(
+        db, terminal=terminal, requested_slug=payload.organization_slug
+    )
+
+    employee = _verify_employee_secret(
+        db,
+        organization_id=org.id,
+        employee_code=payload.employee_code,
+        secret=payload.password,
+        mode="password",
+    )
+
+    tz = _org_zone(org.timezone)
+    if action == "check_in":
+        shift = db.get(Shift, payload.shift_id)
+        if not shift or shift.organization_id != org.id:
+            raise NotFoundError("Selected shift not found for this organization.")
+        target_date = _effective_shift_work_date(shift, tz, now)
+        _ensure_employee_assigned_to_shift(
+            db,
+            organization_id=org.id,
+            employee=employee,
+            shift_id=shift.id,
+            target_date=target_date,
+        )
+        return perform_check_in(
+            db,
+            organization_id=org.id,
+            employee_code=employee.employee_code,
+            verified_employee=employee,
+            selected_shift=shift,
+            terminal=terminal,
+            location_id=terminal.location_id,
+            source="portal_password",
+            now_utc=now,
+        )
+
+    if action == "check_out":
+        open_session = (
+            db.execute(
+                select(AttendanceSession)
+                .where(
+                    AttendanceSession.organization_id == org.id,
+                    AttendanceSession.employee_id == employee.id,
+                    AttendanceSession.is_open.is_(True),
+                )
+                .order_by(AttendanceSession.check_in_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+        shift = db.get(Shift, payload.shift_id)
+        if not shift or shift.organization_id != org.id:
+            raise NotFoundError("Selected shift not found for this organization.")
+        target_date = (
+            open_session.work_date
+            if open_session
+            else _effective_shift_work_date(shift, tz, now)
+        )
+        _ensure_employee_assigned_to_shift(
+            db,
+            organization_id=org.id,
+            employee=employee,
+            shift_id=shift.id,
+            target_date=target_date,
+        )
+        return perform_check_out(
+            db,
+            organization_id=org.id,
+            employee_code=employee.employee_code,
+            verified_employee=employee,
+            expected_shift_id=shift.id,
+            terminal=terminal,
+            source="portal_password",
+            now_utc=now,
+        )
+
+    raise AppException(f"Unsupported attendance action: {action}")

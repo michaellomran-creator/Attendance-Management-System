@@ -1,0 +1,275 @@
+import { expect, test } from "@playwright/test";
+
+const PLATFORM_EMAIL = "e2e-platform@noram.example.com";
+const PLATFORM_PASS = "E2ePlatform!2026";
+const API_BASE = "http://127.0.0.1:8010/api/v1";
+
+test.describe.serial("NORAM Attendance End-to-End Suite", () => {
+  test("Dual-portal homepage 50/50 -> 80/20 layout, mobile responsiveness, and unregistered device block", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    const employeeSection = page.getByLabel("Employee Attendance Portal");
+    const adminSection = page.getByLabel("Administrator Sign-In");
+    await expect(employeeSection).toBeVisible();
+    await expect(adminSection).toBeVisible();
+
+    // Default 50/50 split
+    const initialEmpBox = await employeeSection.boundingBox();
+    const initialAdminBox = await adminSection.boundingBox();
+    expect(initialEmpBox).not.toBeNull();
+    expect(initialAdminBox).not.toBeNull();
+    expect(Math.abs(initialEmpBox!.width - initialAdminBox!.width)).toBeLessThan(20);
+
+    // Unregistered browser/device cannot see shifts or submit attendance
+    await expect(
+      page.getByText("Authorized Workstation Attendance")
+    ).toBeVisible();
+    await expect(page.locator("#portal-shift-select")).toHaveCount(0);
+
+    // Expanding Admin panel shows ~80% / ~20% while keeping Employee panel visible
+    await page.getByLabel("Email address").click();
+    await page.waitForTimeout(450);
+    const expandedAdminBox = await adminSection.boundingBox();
+    const compressedEmpBox = await employeeSection.boundingBox();
+    expect(expandedAdminBox!.width).toBeGreaterThan(compressedEmpBox!.width * 3);
+    await expect(page.getByText("Open Portal")).toBeVisible();
+
+    // Reset back to 50/50
+    await page.getByRole("button", { name: "50/50 View" }).click();
+    await page.waitForTimeout(450);
+    const resetEmpBox = await employeeSection.boundingBox();
+    const resetAdminBox = await adminSection.boundingBox();
+    expect(Math.abs(resetEmpBox!.width - resetAdminBox!.width)).toBeLessThan(20);
+
+    // Mobile responsive layout has zero horizontal overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(200);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth
+    );
+    expect(overflow).toBe(false);
+    await expect(employeeSection).toBeVisible();
+    await expect(adminSection).toBeVisible();
+  });
+
+  test("Platform Admin onboarding, search/edit, maintenance mode, and Org Admin + terminal attendance lifecycle", async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    // 1. Platform Admin logs in through unified right panel on /
+    await page.getByLabel("Email address").fill(PLATFORM_EMAIL);
+    await page.getByLabel("Password", { exact: true }).fill(PLATFORM_PASS);
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/platform/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+
+    // 2. Onboard Organization A (Grand Horizon Hotel) and Organization B (Beta Clinic)
+    await page.getByRole("button", { name: "Onboard Organization" }).click();
+    await page.getByPlaceholder("Organization Name").fill("Grand Horizon Hotel");
+    await page.getByPlaceholder("Contact Person").fill("Sara Tesfaye");
+    await page.getByPlaceholder("Business Email").fill("info@grandhorizon.example.com");
+    await page.getByPlaceholder("Phone Number").fill("+251911220001");
+    await page.getByPlaceholder("Initial Admin Full Name").fill("Horizon Admin");
+    await page.getByPlaceholder("Initial Admin Email").fill("admin@horizon.example.com");
+    await page.getByPlaceholder("Initial Admin Password").fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Create Organization & Admin" }).click();
+    await expect(page.getByText("Grand Horizon Hotel").first()).toBeVisible();
+
+    await page.getByRole("button", { name: "Onboard Organization" }).click();
+    await page.getByPlaceholder("Organization Name").fill("Beta Care Clinic");
+    await page.getByPlaceholder("Contact Person").fill("Dawit Bekele");
+    await page.getByPlaceholder("Business Email").fill("info@betaclinic.example.com");
+    await page.getByPlaceholder("Phone Number").fill("+251911220002");
+    await page.getByPlaceholder("Initial Admin Full Name").fill("Beta Admin");
+    await page.getByPlaceholder("Initial Admin Email").fill("admin@betaclinic.example.com");
+    await page.getByPlaceholder("Initial Admin Password").fill("BetaAdmin!2026");
+    await page.getByRole("button", { name: "Create Organization & Admin" }).click();
+    await expect(page.getByText("Beta Care Clinic").first()).toBeVisible();
+
+    // Search & Edit Organization A via modal
+    await page.getByPlaceholder("Search name, slug, email...").fill("grand-horizon");
+    await expect(page.locator("table").getByText("Beta Care Clinic")).toHaveCount(0);
+    await expect(page.locator("table").getByText("Grand Horizon Hotel")).toBeVisible();
+    await page
+      .locator("tr", { hasText: "grand-horizon-hotel" })
+      .getByRole("button", { name: "Edit" })
+      .click();
+    await expect(page.getByText("Organization Details & Edit")).toBeVisible();
+    await page.getByRole("button", { name: "Save Changes" }).click();
+    await expect(page.getByText("Updated 'Grand Horizon Hotel'.")).toBeVisible();
+
+    // Verify Maintenance Mode blocks org login while preserving Platform Admin access
+    await page.getByRole("button", { name: "Platform Settings" }).click();
+    await page.getByLabel("Maintenance Mode Enabled").check();
+    await page.getByRole("button", { name: "Save Platform Settings" }).click();
+    await expect(page.getByText("Platform settings updated.")).toBeVisible();
+
+    const blockedOrgLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@horizon.example.com", password: "HorizonAdmin!2026" },
+    });
+    expect(blockedOrgLogin.status()).toBe(503);
+
+    // Platform Admin disables maintenance mode
+    await page.getByLabel("Maintenance Mode Enabled").uncheck();
+    await page.getByRole("button", { name: "Save Platform Settings" }).click();
+    await expect(page.getByText("Platform settings updated.")).toBeVisible();
+
+    // Register a Beta Clinic terminal via API to test cross-org terminal rejection later
+    const betaLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@betaclinic.example.com", password: "BetaAdmin!2026" },
+    });
+    expect(betaLogin.status()).toBe(200);
+    const betaToken = (await betaLogin.json()).access_token as string;
+    const betaTermRes = await request.post(`${API_BASE}/terminals`, {
+      headers: { Authorization: `Bearer ${betaToken}` },
+      data: { name: "Beta Front Desk", device_identifier: "BETA-PC-1" },
+    });
+    expect(betaTermRes.status()).toBe(201);
+    const betaTerminalToken = (await betaTermRes.json()).terminal_token as string;
+
+    // Sign out of Platform Admin and verify refresh token was revoked
+    const platformRefresh = await page.evaluate(() =>
+      localStorage.getItem("noram_refresh_token")
+    );
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page).toHaveURL(/\/login/);
+    if (platformRefresh) {
+      const revokedRefresh = await request.post(`${API_BASE}/auth/refresh`, {
+        data: { refresh_token: platformRefresh },
+      });
+      expect(revokedRefresh.status()).toBe(401);
+    }
+
+    // 3. Sign in as Horizon Organization Admin via /
+    await page.goto("/");
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    // Verify Org Admin is rejected from Platform endpoints (isolation)
+    const horizonToken = await page.evaluate(() =>
+      localStorage.getItem("noram_access_token")
+    );
+    const forbiddenPlatform = await request.get(`${API_BASE}/platform/organizations`, {
+      headers: { Authorization: `Bearer ${horizonToken}` },
+    });
+    expect(forbiddenPlatform.status()).toBe(403);
+
+    // 4. Core Org Management Workflows: Department, Employee, Shift + Assignment, Terminals
+    await page.goto("/settings");
+    await page.getByRole("button", { name: "Structure & Terminals" }).click();
+    await page.getByPlaceholder("Department name *").fill("Front Desk");
+    await page.getByRole("button", { name: "Add Department" }).click();
+    await expect(page.getByText("Front Desk").first()).toBeVisible();
+
+    // Register two terminals: Lobby PC and HR PC
+    await page.getByPlaceholder("Terminal Name (e.g. Lobby Tablet)").fill("Lobby PC");
+    await page.getByPlaceholder("Device ID (e.g. LOBBY-01)").fill("HORIZON-LOBBY-1");
+    await page.getByRole("button", { name: "Register Terminal" }).click();
+    const tokenSpan = page.locator("span.break-all").first();
+    await expect(tokenSpan).toContainText("ntk_");
+    const lobbyTerminalToken = (await tokenSpan.textContent())!.trim();
+
+    await page.getByPlaceholder("Terminal Name (e.g. Lobby Tablet)").fill("HR PC");
+    await page.getByPlaceholder("Device ID (e.g. LOBBY-01)").fill("HORIZON-HR-2");
+    await page.getByRole("button", { name: "Register Terminal" }).click();
+    await expect(tokenSpan).not.toHaveText(lobbyTerminalToken);
+    const hrTerminalToken = (await tokenSpan.textContent())!.trim();
+
+    // Create Employee with password
+    await page.goto("/employees");
+    await page.getByRole("button", { name: "Register Employee" }).click();
+    await page.getByPlaceholder("EMP-101").fill("HTL-001");
+    await page.getByPlaceholder("Min 8 characters").fill("EmployeePass!2026");
+    await page.locator('input[required]').nth(2).fill("Mekdes");
+    await page.locator('input[required]').nth(3).fill("Tadesse");
+    await page.getByPlaceholder("+251911...").fill("+251911330001");
+    await page.locator('input[type="date"]').fill("2026-01-01");
+    await page.getByRole("button", { name: "Save Employee" }).click();
+    await expect(page.getByText("HTL-001").first()).toBeVisible();
+
+    // Create Shift and assign it to HTL-001
+    await page.goto("/shifts");
+    await page.getByPlaceholder("Shift Name (e.g. Night Shift)").fill("Morning Shift");
+    await page.getByRole("button", { name: "Save Shift" }).click();
+    await expect(page.locator("table").first().getByText("Morning Shift")).toBeVisible();
+
+    const assignSelects = page.locator("form").nth(1).locator("select");
+    await assignSelects.nth(0).selectOption({ index: 1 });
+    await assignSelects.nth(1).selectOption({ index: 1 });
+    await page.getByRole("button", { name: "Assign", exact: true }).click();
+    await expect(page.locator("table").nth(1).getByText("Mekdes Tadesse")).toBeVisible();
+
+    // 5. Cross-Organization Terminal Rejection on /
+    await page.goto("/?org=grand-horizon-hotel");
+    await page.getByLabel("Organization Terminal Token").fill(betaTerminalToken);
+    await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
+    await expect(
+      page.getByText("Terminal is not authorized for the requested organization.")
+    ).toBeVisible();
+
+    // 6. Authorize Lobby PC and run full Employee ID + Password Check-In & Check-Out workflow
+    await page.getByLabel("Organization Terminal Token").fill(lobbyTerminalToken);
+    await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
+    await expect(page.getByText("Lobby PC").first()).toBeVisible();
+
+    await page.getByLabel("1. Assigned Shift").selectOption({ index: 1 });
+    await page.getByLabel("2. Employee ID").fill("HTL-001");
+    await page.getByLabel("3. Password").fill("EmployeePass!2026");
+    await page.getByRole("button", { name: "Check In" }).click();
+    await expect(page.getByText("Check-in recorded for Mekdes Tadesse")).toBeVisible();
+
+    // Form automatically reset for next employee
+    await expect(page.getByLabel("1. Assigned Shift")).toHaveValue("");
+    await expect(page.getByLabel("2. Employee ID")).toHaveValue("");
+    await expect(page.getByLabel("3. Password")).toHaveValue("");
+
+    await page.getByLabel("1. Assigned Shift").selectOption({ index: 1 });
+    await page.getByLabel("2. Employee ID").fill("HTL-001");
+    await page.getByLabel("3. Password").fill("EmployeePass!2026");
+    await page.getByRole("button", { name: "Check Out" }).click();
+    await expect(page.getByText("Check-out recorded for Mekdes Tadesse")).toBeVisible();
+
+    // 7. Revoke Lobby PC in Settings -> Lobby PC immediately loses authorization
+    await page.goto("/settings");
+    await page.getByRole("button", { name: "Structure & Terminals" }).click();
+    const lobbyRow = page.locator("tr", { hasText: "HORIZON-LOBBY-1" });
+    await lobbyRow.getByRole("button", { name: "Revoke" }).click();
+    await expect(page.getByText("permanently revoked")).toBeVisible();
+
+    await page.goto("/");
+    await expect(
+      page.getByText("Terminal is unauthorized or deactivated")
+    ).toBeVisible();
+    await expect(page.getByLabel("1. Assigned Shift")).toHaveCount(0);
+
+    // 8. Second registered terminal (HR PC) still works cleanly
+    await page.getByLabel("Organization Terminal Token").fill(hrTerminalToken);
+    await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
+    await expect(page.getByText("HR PC").first()).toBeVisible();
+    await page.getByLabel("1. Assigned Shift").selectOption({ index: 1 });
+    await page.getByLabel("2. Employee ID").fill("HTL-001");
+    await page.getByLabel("3. Password").fill("EmployeePass!2026");
+    await page.getByRole("button", { name: "Check In" }).click();
+    await expect(page.getByText("Check-in recorded for Mekdes Tadesse")).toBeVisible();
+
+    // 9. Verify legacy /terminal?token=... strips token from URL bar and /attendance/my/check-in is removed
+    const selfServiceCheck = await request.post(`${API_BASE}/attendance/my/check-in`, {
+      headers: { Authorization: `Bearer ${horizonToken}` },
+    });
+    expect(selfServiceCheck.status()).toBe(404);
+
+    await page.goto(`/terminal?token=${encodeURIComponent(hrTerminalToken)}`);
+    await expect(page.getByText("HR PC").first()).toBeVisible();
+    await expect(page).not.toHaveURL(/token=/);
+  });
+});

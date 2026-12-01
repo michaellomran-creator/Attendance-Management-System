@@ -183,6 +183,10 @@ def submit_leave_request(
     )
     if not emp:
         raise NotFoundError("No employee profile linked to your user account")
+    if emp.employment_status != "active":
+        raise ForbiddenError(
+            f"Employee status is '{emp.employment_status}' and cannot submit leave requests"
+        )
 
     lt = db.get(LeaveType, payload.leave_type_id)
     if not lt or lt.organization_id != auth.organization_id:
@@ -233,10 +237,9 @@ def review_leave_request(
         raise ConflictError("Leave request has already been reviewed")
 
     emp = db.get(Employee, req.employee_id)
-    if (
-        "leave:view_all" not in auth.permissions
-        and "department_manager" in auth.roles
-    ):
+    if emp and emp.user_id == auth.user.id:
+        raise ForbiddenError("You cannot approve or reject your own leave request")
+    if "leave:view_all" not in auth.permissions:
         if not emp or not emp.department_id or emp.department_id not in auth.assigned_department_ids:
             raise ForbiddenError("You are not authorized to review this department's leave request")
 

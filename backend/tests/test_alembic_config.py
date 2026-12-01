@@ -79,11 +79,11 @@ def test_alembic_env_runs_online_and_offline_with_percent_encoded_url(
 def test_alembic_revision_ids_fit_varchar_32_and_single_head() -> None:
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(script.walk_revisions())
-    assert len(revisions) == 2
+    assert len(revisions) == 3
     for rev in revisions:
         assert len(rev.revision) <= 32, f"Revision ID exceeds 32 chars: {rev.revision}"
 
     heads = script.get_heads()
-    assert heads == ["0002_remove_billing"]
+    assert heads == ["0003_employee_password"]
     head_rev = script.get_revision(heads[0])
-    assert head_rev.down_revision == "0001_initial_schema"
+    assert head_rev.down_revision == "0002_remove_billing"

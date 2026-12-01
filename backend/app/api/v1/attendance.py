@@ -10,11 +10,11 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.dependencies import (
     AuthContext,
-    require_org_member,
+    get_authenticated_terminal,
     require_permissions,
 )
-from app.core.exceptions import ForbiddenError, NotFoundError
-from app.models.attendance import AttendanceSession, BreakRecord
+from app.core.exceptions import ForbiddenError
+from app.models.attendance import AttendanceSession, AttendanceTerminal, BreakRecord
 from app.models.employee import Employee
 from app.models.organization import Department, Location, Organization
 from app.models.requests import LeaveRequest
@@ -22,13 +22,13 @@ from app.models.shift import Shift
 from app.schemas.attendance import (
     AttendanceSessionOut,
     DashboardMetricsOut,
+    PortalAttendanceRequest,
+    PortalContextOut,
     TerminalPunchResponse,
 )
 from app.services.attendance_service import (
-    end_employee_break,
-    perform_check_in,
-    perform_check_out,
-    start_employee_break,
+    get_portal_context,
+    perform_portal_attendance,
 )
 
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
@@ -345,117 +345,32 @@ def list_attendance_sessions(
     ]
 
 
-# --- Employee Self-Service Endpoints ---
-def _get_self_employee(db: Session, auth: AuthContext) -> Employee:
-    emp = (
-        db.execute(
-            select(Employee).where(
-                Employee.organization_id == auth.organization_id,
-                Employee.user_id == auth.user.id,
-            )
-        )
-        .scalars()
-        .first()
-    )
-    if not emp:
-        raise NotFoundError("No employee profile is linked to your user account")
-    return emp
-
-
-@router.get("/my/status")
-def get_my_attendance_status(
-    auth: AuthContext = Depends(require_org_member),
+@router.get("/portal/context", response_model=PortalContextOut)
+def get_attendance_portal_context(
+    org: Optional[str] = Query(default=None, min_length=2, max_length=120),
+    terminal: AttendanceTerminal = Depends(get_authenticated_terminal),
     db: Session = Depends(get_db),
-) -> dict:
-    emp = _get_self_employee(db, auth)
-    open_session = (
-        db.execute(
-            select(AttendanceSession).where(
-                AttendanceSession.organization_id == auth.organization_id,
-                AttendanceSession.employee_id == emp.id,
-                AttendanceSession.is_open.is_(True),
-            )
-        )
-        .scalars()
-        .first()
-    )
-    open_break = None
-    if open_session:
-        open_break = (
-            db.execute(
-                select(BreakRecord).where(
-                    BreakRecord.session_id == open_session.id,
-                    BreakRecord.is_open.is_(True),
-                )
-            )
-            .scalars()
-            .first()
-        )
-    state = "checked_out"
-    if open_session:
-        state = "on_break" if open_break else "working"
-
-    return {
-        "state": state,
-        "open_session_id": open_session.id if open_session else None,
-        "check_in_at": open_session.check_in_at if open_session else None,
-        "break_started_at": open_break.break_start_at if open_break else None,
-    }
+) -> PortalContextOut:
+    return get_portal_context(db, terminal=terminal, requested_slug=org)
 
 
-@router.post("/my/check-in", response_model=TerminalPunchResponse)
-def my_check_in(
-    auth: AuthContext = Depends(require_permissions("attendance:record_own")),
+@router.post("/portal/check-in", response_model=TerminalPunchResponse)
+def portal_check_in(
+    payload: PortalAttendanceRequest,
+    terminal: AttendanceTerminal = Depends(get_authenticated_terminal),
     db: Session = Depends(get_db),
 ) -> TerminalPunchResponse:
-    emp = _get_self_employee(db, auth)
-    return perform_check_in(
-        db,
-        organization_id=auth.organization_id,
-        employee_code=emp.employee_code,
-        verified_employee=emp,
-        source="web_employee",
+    return perform_portal_attendance(
+        db, action="check_in", payload=payload, terminal=terminal
     )
 
 
-@router.post("/my/check-out", response_model=TerminalPunchResponse)
-def my_check_out(
-    auth: AuthContext = Depends(require_permissions("attendance:record_own")),
+@router.post("/portal/check-out", response_model=TerminalPunchResponse)
+def portal_check_out(
+    payload: PortalAttendanceRequest,
+    terminal: AttendanceTerminal = Depends(get_authenticated_terminal),
     db: Session = Depends(get_db),
 ) -> TerminalPunchResponse:
-    emp = _get_self_employee(db, auth)
-    return perform_check_out(
-        db,
-        organization_id=auth.organization_id,
-        employee_code=emp.employee_code,
-        verified_employee=emp,
-        source="web_employee",
+    return perform_portal_attendance(
+        db, action="check_out", payload=payload, terminal=terminal
     )
-
-
-@router.post("/my/break/start")
-def my_break_start(
-    auth: AuthContext = Depends(require_permissions("attendance:record_own")),
-    db: Session = Depends(get_db),
-) -> dict:
-    emp = _get_self_employee(db, auth)
-    brk = start_employee_break(
-        db, organization_id=auth.organization_id, employee=emp
-    )
-    return {"id": brk.id, "break_start_at": brk.break_start_at, "is_open": brk.is_open}
-
-
-@router.post("/my/break/end")
-def my_break_end(
-    auth: AuthContext = Depends(require_permissions("attendance:record_own")),
-    db: Session = Depends(get_db),
-) -> dict:
-    emp = _get_self_employee(db, auth)
-    brk = end_employee_break(
-        db, organization_id=auth.organization_id, employee=emp
-    )
-    return {
-        "id": brk.id,
-        "break_end_at": brk.break_end_at,
-        "duration_minutes": brk.duration_minutes,
-    }

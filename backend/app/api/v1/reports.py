@@ -18,10 +18,7 @@ router = APIRouter(prefix="/reports", tags=["Reports & Exports"])
 
 
 def _allowed_depts(auth: AuthContext) -> Optional[set[uuid.UUID]]:
-    if (
-        "attendance:view_all" not in auth.permissions
-        and "department_manager" in auth.roles
-    ):
+    if "attendance:view_all" not in auth.permissions:
         return auth.assigned_department_ids
     return None
 

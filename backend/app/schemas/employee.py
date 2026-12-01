@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import List, Optional
 import uuid
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 
 class EmployeeCreate(BaseModel):
@@ -22,9 +22,16 @@ class EmployeeCreate(BaseModel):
         default="active", pattern="^(active|inactive|suspended|on_leave|terminated)$"
     )
     notes: Optional[str] = None
-    pin: str = Field(min_length=4, max_length=12, pattern="^[0-9]+$")
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+    pin: Optional[str] = Field(default=None, min_length=4, max_length=12, pattern="^[0-9]+$")
     create_user_account: bool = False
     user_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_credential_present(self) -> "EmployeeCreate":
+        if not self.password and not self.pin:
+            raise ValueError("Provide an employee password or PIN.")
+        return self
 
 
 class EmployeeUpdate(BaseModel):
@@ -43,6 +50,7 @@ class EmployeeUpdate(BaseModel):
         default=None, pattern="^(active|inactive|suspended|on_leave|terminated)$"
     )
     notes: Optional[str] = None
+    new_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
     new_pin: Optional[str] = Field(default=None, min_length=4, max_length=12, pattern="^[0-9]+$")
 
 
@@ -65,6 +73,7 @@ class EmployeeOut(BaseModel):
     employment_type: str
     employment_start_date: date
     employment_status: str
+    has_portal_password: bool = False
     notes: Optional[str] = None
     created_at: datetime
 

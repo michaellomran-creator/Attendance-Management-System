@@ -2,10 +2,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
+from app.core.dependencies import ensure_not_in_maintenance
 from app.core.exceptions import ForbiddenError, TooManyRequestsError, UnauthorizedError
 from app.core.security import (
     create_access_token,
@@ -117,6 +118,9 @@ def authenticate_user(
     if not user.is_active:
         raise ForbiddenError("Your user account is inactive")
 
+    if not user.is_platform_admin:
+        ensure_not_in_maintenance(db)
+
     if user.organization_id is not None:
         org = db.get(Organization, user.organization_id)
         if not org or org.status != "active":
@@ -127,10 +131,7 @@ def authenticate_user(
 
     access_token = create_access_token(
         str(user.id),
-        extra_claims={
-            "org_id": str(user.organization_id) if user.organization_id else None,
-            "is_platform_admin": user.is_platform_admin,
-        },
+        extra_claims=_build_access_claims(user),
     )
     raw_refresh = create_refresh_token(str(user.id))
     refresh_row = RefreshToken(
@@ -161,9 +162,102 @@ def authenticate_user(
     )
 
 
+def _build_access_claims(user: User) -> dict:
+    return {
+        "org_id": str(user.organization_id) if user.organization_id else None,
+        "is_platform_admin": user.is_platform_admin,
+        "tv": user.token_version,
+    }
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def revoke_user_refresh_tokens(db: Session, user_id: uuid.UUID) -> None:
+    """Revoke all active refresh tokens for a user."""
+    now = datetime.now(timezone.utc)
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+
+
+def revoke_organization_refresh_tokens(
+    db: Session, organization_id: uuid.UUID
+) -> None:
+    """Revoke all active refresh tokens for every user in an organization."""
+    now = datetime.now(timezone.utc)
+    org_user_ids = select(User.id).where(User.organization_id == organization_id)
+    db.execute(
+        update(RefreshToken)
+        .where(
+            RefreshToken.user_id.in_(org_user_ids),
+            RefreshToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+
+
+def logout_user(
+    db: Session,
+    *,
+    raw_refresh_token: Optional[str] = None,
+    current_user: Optional[User] = None,
+    ip_address: Optional[str] = None,
+) -> None:
+    if current_user is None and not raw_refresh_token:
+        raise UnauthorizedError("Authentication or refresh token is required")
+
+    now = datetime.now(timezone.utc)
+    actor_user_id: Optional[uuid.UUID] = current_user.id if current_user else None
+    actor_email: Optional[str] = current_user.email if current_user else None
+    org_id: Optional[uuid.UUID] = current_user.organization_id if current_user else None
+
+    if raw_refresh_token:
+        payload = decode_token(raw_refresh_token)
+        if not payload or payload.get("type") != "refresh":
+            raise UnauthorizedError("Invalid refresh token")
+        token_digest = hash_token(raw_refresh_token)
+        stored = (
+            db.execute(
+                select(RefreshToken).where(RefreshToken.token_hash == token_digest)
+            )
+            .scalars()
+            .first()
+        )
+        if stored:
+            if current_user is not None and stored.user_id != current_user.id:
+                raise ForbiddenError("Cannot revoke another user's session")
+            if stored.revoked_at is None:
+                stored.revoked_at = now
+            if actor_user_id is None:
+                token_user = db.get(User, stored.user_id)
+                if token_user:
+                    actor_user_id = token_user.id
+                    actor_email = token_user.email
+                    org_id = token_user.organization_id
+    elif current_user is not None:
+        revoke_user_refresh_tokens(db, current_user.id)
+
+    if actor_user_id is not None:
+        record_audit_log(
+            db,
+            action="auth.logout",
+            entity_type="user",
+            entity_id=str(actor_user_id),
+            organization_id=org_id,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            ip_address=ip_address,
+        )
+    db.commit()
+
+
 def refresh_access_token(db: Session, raw_refresh_token: str) -> TokenResponse:
     payload = decode_token(raw_refresh_token)
-    if not payload or payload.get("type") != "refresh":
+    if not payload or payload.get("type") != "refresh" or not payload.get("sub"):
         raise UnauthorizedError("Invalid refresh token")
 
     token_digest = hash_token(raw_refresh_token)
@@ -175,7 +269,16 @@ def refresh_access_token(db: Session, raw_refresh_token: str) -> TokenResponse:
         .first()
     )
     now = datetime.now(timezone.utc)
-    if not stored or stored.revoked_at is not None or stored.expires_at < now:
+    if not stored:
+        raise UnauthorizedError("Refresh token is expired or revoked")
+
+    if stored.revoked_at is not None:
+        # Refresh token reuse detected — revoke all active sessions for this user.
+        revoke_user_refresh_tokens(db, stored.user_id)
+        db.commit()
+        raise UnauthorizedError("Refresh token is expired or revoked")
+
+    if _as_utc(stored.expires_at) < now or str(stored.user_id) != str(payload.get("sub")):
         raise UnauthorizedError("Refresh token is expired or revoked")
 
     user = (
@@ -193,9 +296,30 @@ def refresh_access_token(db: Session, raw_refresh_token: str) -> TokenResponse:
         .first()
     )
     if not user or not user.is_active:
+        revoke_user_refresh_tokens(db, stored.user_id)
+        db.commit()
         raise UnauthorizedError("User account is inactive")
 
-    stored.revoked_at = now
+    if not user.is_platform_admin:
+        ensure_not_in_maintenance(db)
+
+    if user.organization_id is not None:
+        org = db.get(Organization, user.organization_id)
+        if not org or org.status != "active":
+            revoke_user_refresh_tokens(db, user.id)
+            db.commit()
+            raise ForbiddenError("Your organization account is suspended or inactive")
+
+    revoked_result = db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == stored.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    if revoked_result.rowcount != 1:
+        revoke_user_refresh_tokens(db, user.id)
+        db.commit()
+        raise UnauthorizedError("Refresh token is expired or revoked")
+
     new_refresh = create_refresh_token(str(user.id))
     db.add(
         RefreshToken(
@@ -206,10 +330,7 @@ def refresh_access_token(db: Session, raw_refresh_token: str) -> TokenResponse:
     )
     access_token = create_access_token(
         str(user.id),
-        extra_claims={
-            "org_id": str(user.organization_id) if user.organization_id else None,
-            "is_platform_admin": user.is_platform_admin,
-        },
+        extra_claims=_build_access_claims(user),
     )
     db.commit()
 
@@ -228,6 +349,8 @@ def change_user_password(
         raise UnauthorizedError("Current password is incorrect")
     user.password_hash = hash_secret(new_password)
     user.must_change_password = False
+    user.token_version = (user.token_version or 1) + 1
+    revoke_user_refresh_tokens(db, user.id)
     record_audit_log(
         db,
         action="auth.password_changed",

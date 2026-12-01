@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Any, Dict, Optional
 import uuid
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+from app.schemas.organization import _validate_timezone
 
 
 class OrganizationOnboardRequest(BaseModel):
@@ -48,6 +50,51 @@ class PlatformSettingsUpdate(BaseModel):
     support_email: Optional[EmailStr] = None
     default_timezone: Optional[str] = None
     maintenance_mode: Optional[bool] = None
+
+    @field_validator("default_timezone")
+    @classmethod
+    def check_default_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone(v)
+
+
+class PlatformOrganizationUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=200)
+    organization_type: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    contact_person: Optional[str] = Field(default=None, min_length=2, max_length=150)
+    business_email: Optional[EmailStr] = None
+    phone_number: Optional[str] = Field(default=None, min_length=5, max_length=50)
+    country: Optional[str] = Field(default=None, max_length=100)
+    timezone: Optional[str] = Field(default=None, max_length=64)
+    address: Optional[str] = None
+    estimated_employees: Optional[int] = Field(default=None, gt=0)
+
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone(v)
+
+
+class PlatformUserCreate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=180)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+
+
+class PlatformUserUpdate(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=180)
+    is_active: Optional[bool] = None
+
+
+class PlatformUserOut(BaseModel):
+    id: uuid.UUID
+    email: str
+    full_name: str
+    is_active: bool
+    is_platform_admin: bool
+    last_login_at: Optional[datetime] = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
 class PlatformSettingsOut(BaseModel):

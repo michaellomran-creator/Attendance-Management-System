@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
@@ -28,23 +28,27 @@ export default function AttendanceRecordsPage() {
   const [statusFilter, setStatusFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const loadSessions = useCallback(async () => {
-    try {
-      const params = new URLSearchParams({ limit: "150" });
-      if (workDate) params.set("work_date", workDate);
-      if (statusFilter) params.set("status", statusFilter);
-      const data = await apiFetch<AttendanceSession[]>(
-        `/attendance/sessions?${params.toString()}`
-      );
-      setSessions(data);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to load records");
-    }
-  }, [workDate, statusFilter]);
-
   useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const params = new URLSearchParams({ limit: "150" });
+        if (workDate) params.set("work_date", workDate);
+        if (statusFilter) params.set("status", statusFilter);
+        const data = await apiFetch<AttendanceSession[]>(
+          `/attendance/sessions?${params.toString()}`
+        );
+        if (!cancelled) setSessions(data);
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load records");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [workDate, statusFilter]);
 
   return (
     <AppShell

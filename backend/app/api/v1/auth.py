@@ -1,11 +1,19 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import AuthContext, get_client_ip, get_current_auth
+from app.core.dependencies import (
+    AuthContext,
+    get_client_ip,
+    get_current_auth,
+    get_optional_current_auth,
+)
 from app.schemas.auth import (
     ChangePasswordRequest,
     LoginRequest,
+    LogoutRequest,
     RefreshTokenRequest,
     TokenResponse,
     UserProfileResponse,
@@ -14,6 +22,7 @@ from app.services.auth_service import (
     authenticate_user,
     build_user_profile,
     change_user_password,
+    logout_user,
     refresh_access_token,
 )
 
@@ -58,4 +67,19 @@ def change_password(
 ) -> None:
     change_user_password(
         db, auth.user, payload.current_password, payload.new_password
+    )
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(
+    request: Request,
+    payload: Optional[LogoutRequest] = None,
+    auth: Optional[AuthContext] = Depends(get_optional_current_auth),
+    db: Session = Depends(get_db),
+) -> None:
+    logout_user(
+        db,
+        raw_refresh_token=payload.refresh_token if payload else None,
+        current_user=auth.user if auth else None,
+        ip_address=get_client_ip(request),
     )

@@ -30,6 +30,20 @@ def empty_db() -> Generator[Session, None, None]:
         Base.metadata.drop_all(bind=engine)
 
 
+PROD_TEST_DB_URL = "postgresql+psycopg://u:p@db.neon.tech/prod?sslmode=require"
+PROD_TEST_SECRET = "prod-test-secret-key-at-least-32-chars-long-999"
+
+
+def _prod_settings(**overrides) -> Settings:
+    return Settings(
+        _env_file=None,
+        APP_ENV="production",
+        DATABASE_URL=PROD_TEST_DB_URL,
+        SECRET_KEY=PROD_TEST_SECRET,
+        **overrides,
+    )
+
+
 def _assert_nothing_written(db: Session) -> None:
     assert db.execute(select(func.count(Permission.id))).scalar_one() == 0
     assert db.execute(select(func.count(Role.id))).scalar_one() == 0
@@ -42,9 +56,7 @@ def _assert_nothing_written(db: Session) -> None:
 def test_production_seed_rejects_missing_or_blank_password_before_writes(
     empty_db: Session, bad_password: str
 ) -> None:
-    cfg = Settings(
-        _env_file=None,
-        APP_ENV="production",
+    cfg = _prod_settings(
         PLATFORM_ADMIN_EMAIL="owner@noramdigital.com",
         PLATFORM_ADMIN_PASSWORD=bad_password,
     )
@@ -60,14 +72,8 @@ def test_production_seed_rejects_dev_default_password_without_leaking_secret(
 ) -> None:
     # Covers both implicit fallback default and explicit default string
     for cfg in (
-        Settings(
-            _env_file=None,
-            APP_ENV="production",
-            PLATFORM_ADMIN_EMAIL="owner@noramdigital.com",
-        ),
-        Settings(
-            _env_file=None,
-            APP_ENV="production",
+        _prod_settings(PLATFORM_ADMIN_EMAIL="owner@noramdigital.com"),
+        _prod_settings(
             PLATFORM_ADMIN_EMAIL="owner@noramdigital.com",
             PLATFORM_ADMIN_PASSWORD=DEV_DEFAULT_PLATFORM_ADMIN_PASSWORD,
         ),
@@ -94,9 +100,7 @@ def test_production_seed_rejects_dev_default_password_without_leaking_secret(
 def test_production_seed_rejects_weak_password_and_hides_value(
     empty_db: Session, weak_password: str
 ) -> None:
-    cfg = Settings(
-        _env_file=None,
-        APP_ENV="production",
+    cfg = _prod_settings(
         PLATFORM_ADMIN_EMAIL="owner@noramdigital.com",
         PLATFORM_ADMIN_PASSWORD=weak_password,
     )
@@ -112,9 +116,7 @@ def test_production_seed_rejects_weak_password_and_hides_value(
 def test_production_seed_rejects_invalid_email_before_writes(
     empty_db: Session, bad_email: str
 ) -> None:
-    cfg = Settings(
-        _env_file=None,
-        APP_ENV="production",
+    cfg = _prod_settings(
         PLATFORM_ADMIN_EMAIL=bad_email,
         PLATFORM_ADMIN_PASSWORD="StrongProdPassword!2026#",
     )
@@ -129,9 +131,7 @@ def test_production_seed_succeeds_with_valid_credentials_and_is_idempotent(
     empty_db: Session,
 ) -> None:
     strong_pw = "ProdOwner!2026#SecurePass"
-    cfg = Settings(
-        _env_file=None,
-        APP_ENV="production",
+    cfg = _prod_settings(
         PLATFORM_ADMIN_EMAIL="Owner@NoramDigital.com",
         PLATFORM_ADMIN_PASSWORD=strong_pw,
         SEED_DEMO_DATA=False,

@@ -26,6 +26,8 @@ def build_engine(database_url: Optional[str] = None) -> Engine:
 
     if url.startswith("postgresql"):
         kwargs["connect_args"] = {"connect_timeout": 10}
+    elif url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False}
 
     if is_vercel_serverless():
         kwargs["poolclass"] = NullPool

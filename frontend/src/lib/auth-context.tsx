@@ -1,6 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   apiFetch,
   clearStoredTokens,
@@ -28,7 +29,7 @@ interface AuthContextValue {
   user: UserProfile | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<UserProfile>;
-  logout: () => void;
+  logout: () => Promise<void>;
   hasPermission: (perm: string) => boolean;
   refreshProfile: () => Promise<void>;
 }
@@ -36,6 +37,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -58,8 +60,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    refreshProfile();
-  }, [refreshProfile]);
+    let cancelled = false;
+    (async () => {
+      const { access } = getStoredTokens();
+      if (!access) {
+        if (!cancelled) {
+          setUser(null);
+          setLoading(false);
+        }
+        return;
+      }
+      try {
+        const profile = await apiFetch<UserProfile>("/auth/me");
+        if (!cancelled) setUser(profile);
+      } catch {
+        clearStoredTokens();
+        if (!cancelled) setUser(null);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const login = async (email: string, password: string): Promise<UserProfile> => {
     const data = await apiFetch<{
@@ -76,12 +100,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return data.user;
   };
 
-  const logout = () => {
+  const logout = async () => {
+    const { access, refresh } = getStoredTokens();
     clearStoredTokens();
     setUser(null);
-    if (typeof window !== "undefined") {
-      window.location.href = "/login";
+    try {
+      if (refresh || access) {
+        await apiFetch("/auth/logout", {
+          method: "POST",
+          skipAuth: true,
+          keepalive: true,
+          headers: access ? { Authorization: `Bearer ${access}` } : undefined,
+          body: JSON.stringify(refresh ? { refresh_token: refresh } : {}),
+        });
+      }
+    } catch {
+      // Ignore network/token errors during logout; local session is already cleared.
     }
+    router.push("/login");
   };
 
   const hasPermission = (perm: string) => {
