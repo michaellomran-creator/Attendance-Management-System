@@ -44,13 +44,19 @@ from app.services.platform_service import (
 router = APIRouter(prefix="/platform", tags=["Platform Administration"])
 
 
-def _serialize_org_out(db: Session, org: Organization) -> OrganizationOut:
-    active_emp = db.execute(
-        select(func.count(Employee.id)).where(
-            Employee.organization_id == org.id,
-            Employee.employment_status == "active",
-        )
-    ).scalar_one()
+def _serialize_org_out(
+    db: Session,
+    org: Organization,
+    *,
+    active_employees_count: Optional[int] = None,
+) -> OrganizationOut:
+    if active_employees_count is None:
+        active_employees_count = db.execute(
+            select(func.count(Employee.id)).where(
+                Employee.organization_id == org.id,
+                Employee.employment_status == "active",
+            )
+        ).scalar_one()
     return OrganizationOut(
         id=org.id,
         name=org.name,
@@ -65,7 +71,7 @@ def _serialize_org_out(db: Session, org: Organization) -> OrganizationOut:
         estimated_employees=org.estimated_employees,
         status=org.status,
         created_at=org.created_at,
-        active_employees_count=active_emp,
+        active_employees_count=active_employees_count,
     )
 
 
@@ -95,7 +101,25 @@ def list_organizations(
             | Organization.slug.ilike(like)
         )
     orgs = db.execute(query).scalars().all()
-    return [_serialize_org_out(db, org) for org in orgs]
+    if not orgs:
+        return []
+
+    org_ids = [org.id for org in orgs]
+    counts_rows = db.execute(
+        select(Employee.organization_id, func.count(Employee.id))
+        .where(
+            Employee.organization_id.in_(org_ids),
+            Employee.employment_status == "active",
+        )
+        .group_by(Employee.organization_id)
+    ).all()
+    counts_by_org = {org_id: count for org_id, count in counts_rows}
+    return [
+        _serialize_org_out(
+            db, org, active_employees_count=counts_by_org.get(org.id, 0)
+        )
+        for org in orgs
+    ]
 
 
 @router.get("/organizations/{organization_id}", response_model=OrganizationOut)

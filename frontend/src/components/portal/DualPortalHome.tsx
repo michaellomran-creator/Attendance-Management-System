@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { useSearchParams } from "next/navigation";
 import { MotionConfig, motion } from "motion/react";
 import {
@@ -71,19 +71,35 @@ export function DualPortalHome({
     getServerDesktopSnapshot
   );
 
-  const activatePortal = (target: ActivePortal) => {
+  const activatePortal = useCallback((target: ActivePortal) => {
     setHasInteracted(true);
-    setActivePortal(target);
-  };
+    setActivePortal((prev) => (prev === target ? prev : target));
+  }, []);
 
-  const selectPortalFromHeader = (target: "employee" | "admin") => {
-    activatePortal(target);
-    if (!isDesktop) {
-      const node =
-        target === "employee" ? employeeSectionRef.current : adminSectionRef.current;
-      node?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  };
+  const activateEmployee = useCallback(
+    () => activatePortal("employee"),
+    [activatePortal]
+  );
+  const activateAdmin = useCallback(
+    () => activatePortal("admin"),
+    [activatePortal]
+  );
+  const resetSplit = useCallback(
+    () => activatePortal(null),
+    [activatePortal]
+  );
+
+  const selectPortalFromHeader = useCallback(
+    (target: "employee" | "admin") => {
+      activatePortal(target);
+      if (!isDesktop) {
+        const node =
+          target === "employee" ? employeeSectionRef.current : adminSectionRef.current;
+        node?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    },
+    [activatePortal, isDesktop]
+  );
 
   const leftBasis =
     activePortal === "employee"
@@ -100,7 +116,7 @@ export function DualPortalHome({
 
   const transition = hasInteracted
     ? {
-        duration: 0.36,
+        duration: 0.32,
         ease: [0.22, 1, 0.36, 1] as const,
       }
     : { duration: 0 };
@@ -129,7 +145,7 @@ export function DualPortalHome({
               {isDesktop && activePortal !== null && (
                 <button
                   type="button"
-                  onClick={() => activatePortal(null)}
+                  onClick={resetSplit}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#165250] text-[#E6F1F0] border border-[#276B67] hover:bg-[#1D6764] transition-colors cursor-pointer"
                 >
                   <Columns2 className="w-3.5 h-3.5 text-[#FFD400]" />
@@ -178,18 +194,21 @@ export function DualPortalHome({
               initial={false}
               animate={
                 isDesktop
-                  ? { flexBasis: leftBasis, width: leftBasis }
-                  : { flexBasis: "100%", width: "100%" }
+                  ? { flexBasis: leftBasis }
+                  : { flexBasis: "100%" }
               }
               transition={transition}
-              className="w-full lg:w-1/2 lg:shrink-0 lg:grow-0 overflow-hidden"
+              style={{
+                willChange: isDesktop && hasInteracted ? "flex-basis" : "auto",
+              }}
+              className="w-full lg:w-auto lg:min-w-0 lg:shrink-0 lg:grow-0 overflow-hidden"
             >
               <EmployeeAttendancePanel
                 initialOrgSlug={initialOrgSlug}
                 initialTerminalToken={initialTerminalToken}
                 isExpanded={activePortal === "employee"}
                 isCompressed={isDesktop && activePortal === "admin"}
-                onActivate={() => activatePortal("employee")}
+                onActivate={activateEmployee}
               />
             </motion.section>
 
@@ -200,16 +219,19 @@ export function DualPortalHome({
               initial={false}
               animate={
                 isDesktop
-                  ? { flexBasis: rightBasis, width: rightBasis }
-                  : { flexBasis: "100%", width: "100%" }
+                  ? { flexBasis: rightBasis }
+                  : { flexBasis: "100%" }
               }
               transition={transition}
-              className="w-full lg:w-1/2 lg:shrink-0 lg:grow-0 overflow-hidden border-t lg:border-t-0 lg:border-l border-[#D5CDBD]"
+              style={{
+                willChange: isDesktop && hasInteracted ? "flex-basis" : "auto",
+              }}
+              className="w-full lg:w-auto lg:min-w-0 lg:shrink-0 lg:grow-0 overflow-hidden border-t lg:border-t-0 lg:border-l border-[#D5CDBD]"
             >
               <AdminSignInPanel
                 isExpanded={activePortal === "admin"}
                 isCompressed={isDesktop && activePortal === "employee"}
-                onActivate={() => activatePortal("admin")}
+                onActivate={activateAdmin}
               />
             </motion.section>
           </div>

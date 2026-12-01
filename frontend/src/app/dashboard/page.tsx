@@ -65,8 +65,10 @@ export default function DashboardPage() {
   const [sessions, setSessions] = useState<AttendanceSession[]>([]);
   const [error, setError] = useState<string | null>(null);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
-    if (!user || !isManagerView) return;
+    if (!userId || !isManagerView) return;
     let cancelled = false;
     (async () => {
       try {
@@ -87,7 +89,7 @@ export default function DashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, isManagerView]);
+  }, [userId, isManagerView]);
 
   if (!isManagerView) {
     return (

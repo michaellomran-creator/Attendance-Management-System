@@ -24,43 +24,100 @@ from app.services.audit_service import record_audit_log
 from app.services.rbac_service import get_org_role_by_code
 
 
-def serialize_employee(db: Session, emp: Employee) -> EmployeeOut:
-    dept = db.get(Department, emp.department_id) if emp.department_id else None
-    pos = db.get(Position, emp.position_id) if emp.position_id else None
-    loc = db.get(Location, emp.location_id) if emp.location_id else None
-    cred = (
-        db.execute(
+def serialize_employees_batch(
+    db: Session, employees: List[Employee]
+) -> List[EmployeeOut]:
+    """Serialize a list of employees without N+1 queries."""
+    if not employees:
+        return []
+
+    emp_ids = [e.id for e in employees]
+    org_ids = {e.organization_id for e in employees}
+    dept_ids = {e.department_id for e in employees if e.department_id is not None}
+    pos_ids = {e.position_id for e in employees if e.position_id is not None}
+    loc_ids = {e.location_id for e in employees if e.location_id is not None}
+
+    depts = (
+        {
+            d.id: d.name
+            for d in db.execute(select(Department).where(Department.id.in_(dept_ids)))
+            .scalars()
+            .all()
+        }
+        if dept_ids
+        else {}
+    )
+    positions = (
+        {
+            p.id: p.title
+            for p in db.execute(select(Position).where(Position.id.in_(pos_ids)))
+            .scalars()
+            .all()
+        }
+        if pos_ids
+        else {}
+    )
+    locations = (
+        {
+            l.id: l.name
+            for l in db.execute(select(Location).where(Location.id.in_(loc_ids)))
+            .scalars()
+            .all()
+        }
+        if loc_ids
+        else {}
+    )
+    creds = {
+        c.employee_id: c
+        for c in db.execute(
             select(EmployeeCredential).where(
-                EmployeeCredential.employee_id == emp.id,
-                EmployeeCredential.organization_id == emp.organization_id,
+                EmployeeCredential.employee_id.in_(emp_ids),
+                EmployeeCredential.organization_id.in_(org_ids),
             )
         )
         .scalars()
-        .first()
-    )
-    return EmployeeOut(
-        id=emp.id,
-        organization_id=emp.organization_id,
-        employee_code=emp.employee_code,
-        user_id=emp.user_id,
-        first_name=emp.first_name,
-        last_name=emp.last_name,
-        email=emp.email,
-        phone_number=emp.phone_number,
-        department_id=emp.department_id,
-        department_name=dept.name if dept else None,
-        position_id=emp.position_id,
-        position_title=pos.title if pos else None,
-        location_id=emp.location_id,
-        location_name=loc.name if loc else None,
-        supervisor_id=emp.supervisor_id,
-        employment_type=emp.employment_type,
-        employment_start_date=emp.employment_start_date,
-        employment_status=emp.employment_status,
-        has_portal_password=bool(cred and cred.password_hash),
-        notes=emp.notes,
-        created_at=emp.created_at,
-    )
+        .all()
+    }
+
+    result: List[EmployeeOut] = []
+    for emp in employees:
+        cred = creds.get(emp.id)
+        result.append(
+            EmployeeOut(
+                id=emp.id,
+                organization_id=emp.organization_id,
+                employee_code=emp.employee_code,
+                user_id=emp.user_id,
+                first_name=emp.first_name,
+                last_name=emp.last_name,
+                email=emp.email,
+                phone_number=emp.phone_number,
+                department_id=emp.department_id,
+                department_name=depts.get(emp.department_id)
+                if emp.department_id
+                else None,
+                position_id=emp.position_id,
+                position_title=positions.get(emp.position_id)
+                if emp.position_id
+                else None,
+                location_id=emp.location_id,
+                location_name=locations.get(emp.location_id)
+                if emp.location_id
+                else None,
+                supervisor_id=emp.supervisor_id,
+                employment_type=emp.employment_type,
+                employment_start_date=emp.employment_start_date,
+                employment_status=emp.employment_status,
+                has_portal_password=bool(cred and cred.password_hash),
+                notes=emp.notes,
+                created_at=emp.created_at,
+            )
+        )
+    return result
+
+
+def serialize_employee(db: Session, emp: Employee) -> EmployeeOut:
+    return serialize_employees_batch(db, [emp])[0]
 
 
 def validate_employee_org_refs(

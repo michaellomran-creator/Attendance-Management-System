@@ -24,7 +24,9 @@ from app.schemas.auth import TokenResponse, UserProfileResponse
 from app.services.audit_service import record_audit_log
 
 
-def build_user_profile(db: Session, user: User) -> UserProfileResponse:
+def build_user_profile(
+    db: Session, user: User, *, organization: Optional[Organization] = None
+) -> UserProfileResponse:
     role_codes: list[str] = []
     permission_codes: set[str] = set()
     for ur in user.user_roles:
@@ -36,17 +38,17 @@ def build_user_profile(db: Session, user: User) -> UserProfileResponse:
 
     org_name: Optional[str] = None
     org_tz: Optional[str] = None
+    emp: Optional[Employee] = None
     if user.organization_id:
-        org = db.get(Organization, user.organization_id)
+        org = organization or db.get(Organization, user.organization_id)
         if org:
             org_name = org.name
             org_tz = org.timezone
-
-    emp = (
-        db.execute(select(Employee).where(Employee.user_id == user.id))
-        .scalars()
-        .first()
-    )
+        emp = (
+            db.execute(select(Employee).where(Employee.user_id == user.id))
+            .scalars()
+            .first()
+        )
 
     dept_ids: list[uuid.UUID] = []
     for raw_id in user.assigned_department_ids or []:
@@ -121,6 +123,7 @@ def authenticate_user(
     if not user.is_platform_admin:
         ensure_not_in_maintenance(db)
 
+    org: Optional[Organization] = None
     if user.organization_id is not None:
         org = db.get(Organization, user.organization_id)
         if not org or org.status != "active":
@@ -158,7 +161,7 @@ def authenticate_user(
         access_token=access_token,
         refresh_token=raw_refresh,
         expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        user=build_user_profile(db, user),
+        user=build_user_profile(db, user, organization=org),
     )
 
 

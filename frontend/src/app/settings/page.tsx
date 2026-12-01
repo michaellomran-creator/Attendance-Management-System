@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Building2, Copy, Globe } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
+import { AlertBanners, useAutoDismissNotice } from "@/components/ui/NoticeBanner";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import {
@@ -61,78 +62,63 @@ export default function OrganizationSettingsPage() {
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [newTerminalToken, setNewTerminalToken] = useState<string | null>(null);
 
-  const [error, setError] = useState<string | null>(null);
-  const [savedMsg, setSavedMsg] = useState<string | null>(null);
-  const loadSeqRef = useRef(0);
+  const {
+    notice: savedMsg,
+    error,
+    showNotice: setSavedMsg,
+    showError: setError,
+    dismissNotice,
+    dismissError,
+  } = useAutoDismissNotice(4000);
+  const structureLoadedRef = useRef(false);
+  const usersLoadedRef = useRef(false);
 
-  const loadAll = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    try {
-      const [p, s, d, l, pos, t] = await Promise.all([
-        apiFetch<OrgProfile>("/organizations/profile"),
-        apiFetch<OrgSettings>("/organizations/settings"),
-        apiFetch<DepartmentItem[]>("/organizations/departments"),
-        apiFetch<LocationItem[]>("/organizations/locations"),
-        apiFetch<PositionItem[]>("/organizations/positions"),
-        apiFetch<TerminalItem[]>("/terminals"),
-      ]);
-      const [u, a] = await Promise.all([
-        canManageUsers
-          ? apiFetch<OrgUserItem[]>("/organizations/users")
-          : Promise.resolve([]),
-        canViewAudit
-          ? apiFetch<AuditLogItem[]>("/organizations/audit-logs")
-          : Promise.resolve([]),
-      ]);
-      if (seq !== loadSeqRef.current) return;
-      setProfile(p);
-      setSettings(s);
-      setDepartments(d);
-      setLocations(l);
-      setPositions(pos);
-      setTerminals(t);
-      setUsers(u);
-      setAuditLogs(a);
-    } catch (err) {
-      if (seq === loadSeqRef.current) {
-        setError(err instanceof ApiError ? err.message : "Failed to load settings");
-      }
+  const loadStructure = useCallback(async () => {
+    const [d, l, pos, t] = await Promise.all([
+      apiFetch<DepartmentItem[]>("/organizations/departments"),
+      apiFetch<LocationItem[]>("/organizations/locations"),
+      apiFetch<PositionItem[]>("/organizations/positions"),
+      apiFetch<TerminalItem[]>("/terminals"),
+    ]);
+    structureLoadedRef.current = true;
+    setDepartments(d);
+    setLocations(l);
+    setPositions(pos);
+    setTerminals(t);
+  }, []);
+
+  const loadUsers = useCallback(async () => {
+    if (!canManageUsers) return;
+    const promises: [Promise<OrgUserItem[]>, Promise<DepartmentItem[]>?] = [
+      apiFetch<OrgUserItem[]>("/organizations/users"),
+    ];
+    if (!structureLoadedRef.current) {
+      promises.push(apiFetch<DepartmentItem[]>("/organizations/departments"));
     }
-  }, [canManageUsers, canViewAudit]);
+    const [u, d] = await Promise.all(promises);
+    usersLoadedRef.current = true;
+    setUsers(u);
+    if (d) setDepartments(d);
+  }, [canManageUsers]);
 
+  const userId = user?.id ?? null;
+
+  // Load initial Profile & Settings only (2 calls instead of 8)
   useEffect(() => {
+    if (!userId) return;
     let cancelled = false;
-    const seq = ++loadSeqRef.current;
     (async () => {
       try {
-        const [p, s, d, l, pos, t] = await Promise.all([
+        const [p, s] = await Promise.all([
           apiFetch<OrgProfile>("/organizations/profile"),
           apiFetch<OrgSettings>("/organizations/settings"),
-          apiFetch<DepartmentItem[]>("/organizations/departments"),
-          apiFetch<LocationItem[]>("/organizations/locations"),
-          apiFetch<PositionItem[]>("/organizations/positions"),
-          apiFetch<TerminalItem[]>("/terminals"),
         ]);
-        const [u, a] = await Promise.all([
-          canManageUsers
-            ? apiFetch<OrgUserItem[]>("/organizations/users")
-            : Promise.resolve([]),
-          canViewAudit
-            ? apiFetch<AuditLogItem[]>("/organizations/audit-logs")
-            : Promise.resolve([]),
-        ]);
-        if (!cancelled && seq === loadSeqRef.current) {
+        if (!cancelled) {
           setProfile(p);
           setSettings(s);
-          setDepartments(d);
-          setLocations(l);
-          setPositions(pos);
-          setTerminals(t);
-          setUsers(u);
-          setAuditLogs(a);
         }
       } catch (err) {
-        if (!cancelled && seq === loadSeqRef.current) {
+        if (!cancelled) {
           setError(err instanceof ApiError ? err.message : "Failed to load settings");
         }
       }
@@ -140,13 +126,64 @@ export default function OrganizationSettingsPage() {
     return () => {
       cancelled = true;
     };
-  }, [canManageUsers, canViewAudit]);
+  }, [userId, setError]);
+
+  // Lazy-load tab data on demand
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        if (tab === "structure" && !structureLoadedRef.current) {
+          const [d, l, pos, t] = await Promise.all([
+            apiFetch<DepartmentItem[]>("/organizations/departments"),
+            apiFetch<LocationItem[]>("/organizations/locations"),
+            apiFetch<PositionItem[]>("/organizations/positions"),
+            apiFetch<TerminalItem[]>("/terminals"),
+          ]);
+          if (!cancelled) {
+            structureLoadedRef.current = true;
+            setDepartments(d);
+            setLocations(l);
+            setPositions(pos);
+            setTerminals(t);
+          }
+        } else if (tab === "users" && canManageUsers && !usersLoadedRef.current) {
+          const [u, d] = await Promise.all([
+            apiFetch<OrgUserItem[]>("/organizations/users"),
+            !structureLoadedRef.current
+              ? apiFetch<DepartmentItem[]>("/organizations/departments")
+              : Promise.resolve(null),
+          ]);
+          if (!cancelled) {
+            usersLoadedRef.current = true;
+            setUsers(u);
+            if (d) setDepartments(d);
+          }
+        } else if (tab === "audit" && canViewAudit) {
+          const a = await apiFetch<AuditLogItem[]>("/organizations/audit-logs");
+          if (!cancelled) {
+            setAuditLogs(a);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : "Failed to load settings tab data");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, tab, canManageUsers, canViewAudit, setError]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile) return;
-    setError(null);
-    setSavedMsg(null);
+    dismissError();
+    dismissNotice();
     try {
       const updated = await apiFetch<OrgProfile>("/organizations/profile", {
         method: "PATCH",
@@ -162,7 +199,6 @@ export default function OrganizationSettingsPage() {
       });
       setProfile(updated);
       setSavedMsg("Organization profile and timezone updated.");
-      await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to save organization profile");
     }
@@ -171,15 +207,15 @@ export default function OrganizationSettingsPage() {
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    setError(null);
-    setSavedMsg(null);
+    dismissError();
+    dismissNotice();
     try {
-      await apiFetch("/organizations/settings", {
+      const updated = await apiFetch<OrgSettings>("/organizations/settings", {
         method: "PATCH",
         body: JSON.stringify(settings),
       });
+      setSettings(updated);
       setSavedMsg("Organization attendance settings updated.");
-      await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to save settings");
     }
@@ -197,16 +233,12 @@ export default function OrganizationSettingsPage() {
       title="Organization Settings"
       subtitle="Manage organization profile, timezone, structure, users, terminals, and audit logs"
     >
-      {error && (
-        <div className="mb-4 p-3 rounded bg-red-50 border border-red-200 text-xs text-red-800">
-          {error}
-        </div>
-      )}
-      {savedMsg && (
-        <div className="mb-4 p-3 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-          {savedMsg}
-        </div>
-      )}
+      <AlertBanners
+        error={error}
+        notice={savedMsg}
+        onDismissError={dismissError}
+        onDismissNotice={dismissNotice}
+      />
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 mb-6 border-b border-[#D5CDBD] pb-3">
@@ -495,15 +527,9 @@ export default function OrganizationSettingsPage() {
           locations={locations}
           positions={positions}
           terminals={terminals}
-          onReload={loadAll}
-          onError={(msg) => {
-            setSavedMsg(null);
-            setError(msg);
-          }}
-          onNotice={(msg) => {
-            setError(null);
-            setSavedMsg(msg);
-          }}
+          onReload={loadStructure}
+          onError={setError}
+          onNotice={setSavedMsg}
           onNewTerminalToken={(token) => setNewTerminalToken(token)}
         />
       )}
@@ -513,15 +539,9 @@ export default function OrganizationSettingsPage() {
           currentUserId={user?.id || ""}
           users={users}
           departments={departments}
-          onReload={loadAll}
-          onError={(msg) => {
-            setSavedMsg(null);
-            setError(msg);
-          }}
-          onNotice={(msg) => {
-            setError(null);
-            setSavedMsg(msg);
-          }}
+          onReload={loadUsers}
+          onError={setError}
+          onNotice={setSavedMsg}
         />
       )}
 

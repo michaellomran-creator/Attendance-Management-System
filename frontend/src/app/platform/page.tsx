@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Building2, Pencil, Plus, Search, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
+import { AlertBanners, useAutoDismissNotice } from "@/components/ui/NoticeBanner";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
@@ -38,14 +39,25 @@ export default function PlatformAdminPage() {
   const [auditLogs, setAuditLogs] = useState<PlatformAuditLogItem[]>([]);
 
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [auditActionFilter, setAuditActionFilter] = useState("");
+  const [debouncedAuditFilter, setDebouncedAuditFilter] = useState("");
 
   const [showOnboard, setShowOnboard] = useState(false);
   const [editingOrg, setEditingOrg] = useState<PlatformOrgItem | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const loadSeqRef = useRef(0);
+  const {
+    notice,
+    error,
+    showNotice,
+    showError,
+    dismissNotice,
+    dismissError,
+  } = useAutoDismissNotice(4000);
+
+  const orgSeqRef = useRef(0);
+  const usersLoadedRef = useRef(false);
+  const settingsLoadedRef = useRef(false);
 
   const [form, setForm] = useState({
     name: "",
@@ -60,84 +72,138 @@ export default function PlatformAdminPage() {
     admin_password: "",
   });
 
-  const loadAll = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    try {
-      const orgParams = new URLSearchParams();
-      if (search.trim()) orgParams.set("search", search.trim());
-      if (statusFilter) orgParams.set("status", statusFilter);
-
-      const logParams = new URLSearchParams();
-      if (auditActionFilter.trim()) logParams.set("action", auditActionFilter.trim());
-
-      const [a, o, u, ps, logs] = await Promise.all([
-        apiFetch<Analytics>("/platform/analytics"),
-        apiFetch<PlatformOrgItem[]>(`/platform/organizations?${orgParams.toString()}`),
-        apiFetch<PlatformUserItem[]>("/platform/users"),
-        apiFetch<PlatformSettingsData>("/platform/settings"),
-        apiFetch<PlatformAuditLogItem[]>(`/platform/audit-logs?${logParams.toString()}`),
-      ]);
-      if (seq !== loadSeqRef.current) return;
-      setAnalytics(a);
-      setOrgs(o);
-      setPlatformUsers(u);
-      setPlatformSettings(ps);
-      setAuditLogs(logs);
-    } catch (err) {
-      if (seq === loadSeqRef.current) {
-        setError(err instanceof ApiError ? err.message : "Failed to load platform data");
-      }
-    }
-  }, [search, statusFilter, auditActionFilter]);
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
 
   useEffect(() => {
+    const t = setTimeout(() => setDebouncedAuditFilter(auditActionFilter.trim()), 250);
+    return () => clearTimeout(t);
+  }, [auditActionFilter]);
+
+  const loadAnalytics = useCallback(async () => {
+    const a = await apiFetch<Analytics>("/platform/analytics");
+    setAnalytics(a);
+  }, []);
+
+  const loadOrganizations = useCallback(async () => {
+    const seq = ++orgSeqRef.current;
+    const orgParams = new URLSearchParams();
+    if (debouncedSearch) orgParams.set("search", debouncedSearch);
+    if (statusFilter) orgParams.set("status", statusFilter);
+    const o = await apiFetch<PlatformOrgItem[]>(
+      `/platform/organizations?${orgParams.toString()}`
+    );
+    if (seq === orgSeqRef.current) {
+      setOrgs(o);
+    }
+  }, [debouncedSearch, statusFilter]);
+
+  const loadUsers = useCallback(async () => {
+    const u = await apiFetch<PlatformUserItem[]>("/platform/users");
+    usersLoadedRef.current = true;
+    setPlatformUsers(u);
+  }, []);
+
+  // Initial overview & organizations data (only when confirmed Platform Admin)
+  useEffect(() => {
+    if (!user?.is_platform_admin) return;
     let cancelled = false;
-    const seq = ++loadSeqRef.current;
     (async () => {
       try {
-        const orgParams = new URLSearchParams();
-        if (search.trim()) orgParams.set("search", search.trim());
-        if (statusFilter) orgParams.set("status", statusFilter);
-
-        const logParams = new URLSearchParams();
-        if (auditActionFilter.trim()) logParams.set("action", auditActionFilter.trim());
-
-        const [a, o, u, ps, logs] = await Promise.all([
-          apiFetch<Analytics>("/platform/analytics"),
-          apiFetch<PlatformOrgItem[]>(`/platform/organizations?${orgParams.toString()}`),
-          apiFetch<PlatformUserItem[]>("/platform/users"),
-          apiFetch<PlatformSettingsData>("/platform/settings"),
-          apiFetch<PlatformAuditLogItem[]>(`/platform/audit-logs?${logParams.toString()}`),
-        ]);
-        if (!cancelled && seq === loadSeqRef.current) {
-          setAnalytics(a);
-          setOrgs(o);
-          setPlatformUsers(u);
-          setPlatformSettings(ps);
-          setAuditLogs(logs);
-        }
+        const a = await apiFetch<Analytics>("/platform/analytics");
+        if (!cancelled) setAnalytics(a);
       } catch (err) {
-        if (!cancelled && seq === loadSeqRef.current) {
-          setError(err instanceof ApiError ? err.message : "Failed to load platform data");
+        if (!cancelled) {
+          showError(err instanceof ApiError ? err.message : "Failed to load platform analytics");
         }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [search, statusFilter, auditActionFilter]);
+  }, [user?.is_platform_admin, showError]);
+
+  useEffect(() => {
+    if (!user?.is_platform_admin) return;
+    let cancelled = false;
+    const seq = ++orgSeqRef.current;
+    (async () => {
+      try {
+        const orgParams = new URLSearchParams();
+        if (debouncedSearch) orgParams.set("search", debouncedSearch);
+        if (statusFilter) orgParams.set("status", statusFilter);
+        const o = await apiFetch<PlatformOrgItem[]>(
+          `/platform/organizations?${orgParams.toString()}`
+        );
+        if (!cancelled && seq === orgSeqRef.current) {
+          setOrgs(o);
+        }
+      } catch (err) {
+        if (!cancelled && seq === orgSeqRef.current) {
+          showError(err instanceof ApiError ? err.message : "Failed to load organizations");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.is_platform_admin, debouncedSearch, statusFilter, showError]);
+
+  // Lazy-load secondary tabs on demand
+  useEffect(() => {
+    if (!user?.is_platform_admin) return;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        if (tab === "users" && !usersLoadedRef.current) {
+          const u = await apiFetch<PlatformUserItem[]>("/platform/users");
+          if (!cancelled) {
+            usersLoadedRef.current = true;
+            setPlatformUsers(u);
+          }
+        } else if (tab === "settings" && !settingsLoadedRef.current) {
+          const ps = await apiFetch<PlatformSettingsData>("/platform/settings");
+          if (!cancelled) {
+            settingsLoadedRef.current = true;
+            setPlatformSettings(ps);
+          }
+        } else if (tab === "audit") {
+          const logParams = new URLSearchParams();
+          if (debouncedAuditFilter) logParams.set("action", debouncedAuditFilter);
+          const logs = await apiFetch<PlatformAuditLogItem[]>(
+            `/platform/audit-logs?${logParams.toString()}`
+          );
+          if (!cancelled) {
+            setAuditLogs(logs);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showError(err instanceof ApiError ? err.message : "Failed to load platform tab data");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.is_platform_admin, tab, debouncedAuditFilter, showError]);
 
   const handleOnboard = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    setNotice(null);
+    dismissError();
+    dismissNotice();
     try {
+      const createdName = form.name;
       await apiFetch("/platform/organizations", {
         method: "POST",
         body: JSON.stringify(form),
       });
       setShowOnboard(false);
-      setNotice(`Organization '${form.name}' onboarded.`);
+      showNotice(`Organization '${createdName}' onboarded.`);
       setForm({
         name: "",
         organization_type: "hotel",
@@ -150,9 +216,9 @@ export default function PlatformAdminPage() {
         admin_email: "",
         admin_password: "",
       });
-      await loadAll();
+      await Promise.all([loadOrganizations(), loadAnalytics()]);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Onboarding failed");
+      showError(err instanceof ApiError ? err.message : "Onboarding failed");
     }
   };
 
@@ -160,35 +226,39 @@ export default function PlatformAdminPage() {
     org: PlatformOrgItem,
     nextStatus: "active" | "suspended" | "inactive"
   ) => {
-    setError(null);
-    setNotice(null);
+    dismissError();
+    dismissNotice();
     try {
-      await apiFetch(`/platform/organizations/${org.id}/status`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      setNotice(`Organization '${org.name}' marked as ${nextStatus}.`);
-      await loadAll();
+      const updated = await apiFetch<PlatformOrgItem>(
+        `/platform/organizations/${org.id}/status`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ status: nextStatus }),
+        }
+      );
+      setOrgs((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      showNotice(`Organization '${org.name}' marked as ${nextStatus}.`);
+      void loadAnalytics();
     } catch (err) {
-      setError(
+      showError(
         err instanceof ApiError ? err.message : "Failed to update organization status"
       );
     }
   };
 
   const handleSavePlatformSettings = async (next: Partial<PlatformSettingsData>) => {
-    setError(null);
-    setNotice(null);
+    dismissError();
+    dismissNotice();
     try {
       const updated = await apiFetch<PlatformSettingsData>("/platform/settings", {
         method: "PATCH",
         body: JSON.stringify(next),
       });
       setPlatformSettings(updated);
-      setNotice("Platform settings updated.");
-      await loadAll();
+      settingsLoadedRef.current = true;
+      showNotice("Platform settings updated.");
     } catch (err) {
-      setError(
+      showError(
         err instanceof ApiError ? err.message : "Failed to save platform settings"
       );
     }
@@ -198,17 +268,14 @@ export default function PlatformAdminPage() {
     <AppShell
       title="Platform Owner Console"
       subtitle="Manage organizations, platform administrators, settings, and audit logs"
+      requirePlatformAdmin
     >
-      {error && (
-        <div className="mb-4 p-3 rounded bg-red-50 border border-red-200 text-xs text-red-800">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="mb-4 p-3 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-          {notice}
-        </div>
-      )}
+      <AlertBanners
+        error={error}
+        notice={notice}
+        onDismissError={dismissError}
+        onDismissNotice={dismissNotice}
+      />
 
       {/* Platform KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
@@ -478,15 +545,9 @@ export default function PlatformAdminPage() {
         <PlatformUsersPanel
           currentUserId={user?.id || ""}
           users={platformUsers}
-          onReload={loadAll}
-          onError={(msg) => {
-            setNotice(null);
-            setError(msg);
-          }}
-          onNotice={(msg) => {
-            setError(null);
-            setNotice(msg);
-          }}
+          onReload={loadUsers}
+          onError={showError}
+          onNotice={showNotice}
         />
       )}
 
@@ -510,15 +571,9 @@ export default function PlatformAdminPage() {
         <OrgDetailEditModal
           org={editingOrg}
           onClose={() => setEditingOrg(null)}
-          onSaved={loadAll}
-          onError={(msg) => {
-            setNotice(null);
-            setError(msg);
-          }}
-          onNotice={(msg) => {
-            setError(null);
-            setNotice(msg);
-          }}
+          onSaved={loadOrganizations}
+          onError={showError}
+          onNotice={showNotice}
         />
       )}
     </AppShell>

@@ -105,26 +105,46 @@ def list_leave_requests(
         query = query.where(LeaveRequest.status == status_filter)
 
     rows = db.execute(query.order_by(LeaveRequest.created_at.desc())).scalars().all()
+    if not rows:
+        return []
+    emp_ids = {r.employee_id for r in rows}
+    lt_ids = {r.leave_type_id for r in rows}
     employees = {
         e.id: e
         for e in db.execute(
-            select(Employee).where(Employee.organization_id == auth.organization_id)
+            select(Employee).where(
+                Employee.organization_id == auth.organization_id,
+                Employee.id.in_(emp_ids),
+            )
         )
         .scalars()
         .all()
     }
-    depts = {
-        d.id: d.name
-        for d in db.execute(
-            select(Department).where(Department.organization_id == auth.organization_id)
-        )
-        .scalars()
-        .all()
+    dept_ids = {
+        e.department_id for e in employees.values() if e.department_id is not None
     }
+    depts = (
+        {
+            d.id: d.name
+            for d in db.execute(
+                select(Department).where(
+                    Department.organization_id == auth.organization_id,
+                    Department.id.in_(dept_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if dept_ids
+        else {}
+    )
     leave_types = {
         lt.id: lt.name
         for lt in db.execute(
-            select(LeaveType).where(LeaveType.organization_id == auth.organization_id)
+            select(LeaveType).where(
+                LeaveType.organization_id == auth.organization_id,
+                LeaveType.id.in_(lt_ids),
+            )
         )
         .scalars()
         .all()

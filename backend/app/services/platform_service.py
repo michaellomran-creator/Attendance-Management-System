@@ -145,13 +145,26 @@ def onboard_organization(
 
 
 def get_platform_analytics(db: Session) -> PlatformAnalyticsOut:
-    total_orgs = db.execute(select(func.count(Organization.id))).scalar_one()
-    active_orgs = db.execute(
-        select(func.count(Organization.id)).where(Organization.status == "active")
-    ).scalar_one()
-    suspended_orgs = db.execute(
-        select(func.count(Organization.id)).where(Organization.status == "suspended")
-    ).scalar_one()
+    org_rows = db.execute(
+        select(
+            Organization.organization_type,
+            Organization.status,
+            func.count(Organization.id),
+        ).group_by(Organization.organization_type, Organization.status)
+    ).all()
+
+    total_orgs = 0
+    active_orgs = 0
+    suspended_orgs = 0
+    organizations_by_type: dict[str, int] = {}
+    for org_type, org_status, count in org_rows:
+        total_orgs += count
+        if org_status == "active":
+            active_orgs += count
+        elif org_status == "suspended":
+            suspended_orgs += count
+        organizations_by_type[org_type] = organizations_by_type.get(org_type, 0) + count
+
     total_active_employees = db.execute(
         select(func.count(Employee.id)).where(Employee.employment_status == "active")
     ).scalar_one()
@@ -163,19 +176,13 @@ def get_platform_analytics(db: Session) -> PlatformAnalyticsOut:
         )
     ).scalar_one()
 
-    type_rows = db.execute(
-        select(Organization.organization_type, func.count(Organization.id)).group_by(
-            Organization.organization_type
-        )
-    ).all()
-
     return PlatformAnalyticsOut(
         total_organizations=total_orgs,
         active_organizations=active_orgs,
         suspended_organizations=suspended_orgs,
         total_active_employees=total_active_employees,
         total_attendance_sessions_today=sessions_today,
-        organizations_by_type={row[0]: row[1] for row in type_rows},
+        organizations_by_type=organizations_by_type,
     )
 
 

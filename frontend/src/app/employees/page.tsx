@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Download, KeyRound, Plus, Search, Upload, X } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
+import { AlertBanners, useAutoDismissNotice } from "@/components/ui/NoticeBanner";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiDownload, apiFetch } from "@/lib/api";
 
@@ -35,6 +36,7 @@ export default function EmployeesPage() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [deptFilter, setDeptFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -44,8 +46,14 @@ export default function EmployeesPage() {
   const [passwordTarget, setPasswordTarget] = useState<Employee | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState("");
   const [resettingPassword, setResettingPassword] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const {
+    notice,
+    error,
+    showNotice: setNotice,
+    showError: setError,
+    dismissNotice,
+    dismissError,
+  } = useAutoDismissNotice(4000);
 
   const [form, setForm] = useState({
     employee_code: "",
@@ -70,46 +78,65 @@ export default function EmployeesPage() {
     errors: { row_number: number; employee_code: string | null; error: string }[];
   } | null>(null);
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  // Fetch static reference lists (departments & locations) once on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [deptData, locData] = await Promise.all([
+          apiFetch<Department[]>("/organizations/departments"),
+          apiFetch<Location[]>("/organizations/locations"),
+        ]);
+        if (!cancelled) {
+          setDepartments(deptData);
+          setLocations(locData);
+        }
+      } catch {
+        // Non-fatal; table load reports primary errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const loadData = useCallback(async () => {
     try {
       const params = new URLSearchParams();
-      if (search.trim()) params.set("search", search.trim());
+      if (debouncedSearch) params.set("search", debouncedSearch);
       if (deptFilter) params.set("department_id", deptFilter);
       if (statusFilter) params.set("employment_status", statusFilter);
 
-      const [empData, deptData, locData] = await Promise.all([
-        apiFetch<{ items: Employee[]; total: number }>(`/employees?${params.toString()}`),
-        apiFetch<Department[]>("/organizations/departments"),
-        apiFetch<Location[]>("/organizations/locations"),
-      ]);
+      const empData = await apiFetch<{ items: Employee[]; total: number }>(
+        `/employees?${params.toString()}`
+      );
       setEmployees(empData.items);
       setTotal(empData.total);
-      setDepartments(deptData);
-      setLocations(locData);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to load employees");
     }
-  }, [search, deptFilter, statusFilter]);
+  }, [debouncedSearch, deptFilter, statusFilter, setError]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const params = new URLSearchParams();
-        if (search.trim()) params.set("search", search.trim());
+        if (debouncedSearch) params.set("search", debouncedSearch);
         if (deptFilter) params.set("department_id", deptFilter);
         if (statusFilter) params.set("employment_status", statusFilter);
 
-        const [empData, deptData, locData] = await Promise.all([
-          apiFetch<{ items: Employee[]; total: number }>(`/employees?${params.toString()}`),
-          apiFetch<Department[]>("/organizations/departments"),
-          apiFetch<Location[]>("/organizations/locations"),
-        ]);
+        const empData = await apiFetch<{ items: Employee[]; total: number }>(
+          `/employees?${params.toString()}`
+        );
         if (!cancelled) {
           setEmployees(empData.items);
           setTotal(empData.total);
-          setDepartments(deptData);
-          setLocations(locData);
         }
       } catch (err) {
         if (!cancelled) {
@@ -120,12 +147,12 @@ export default function EmployeesPage() {
     return () => {
       cancelled = true;
     };
-  }, [search, deptFilter, statusFilter]);
+  }, [debouncedSearch, deptFilter, statusFilter, setError]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    setNotice(null);
+    dismissError();
+    dismissNotice();
     try {
       await apiFetch("/employees", {
         method: "POST",
@@ -140,6 +167,7 @@ export default function EmployeesPage() {
         }),
       });
       setShowCreate(false);
+      setNotice(`Employee ${form.employee_code} registered.`);
       setForm({
         employee_code: "",
         first_name: "",
@@ -164,8 +192,8 @@ export default function EmployeesPage() {
   const handleSetPortalPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!passwordTarget) return;
-    setError(null);
-    setNotice(null);
+    dismissError();
+    dismissNotice();
     setResettingPassword(true);
     try {
       await apiFetch(`/employees/${passwordTarget.id}`, {
@@ -187,7 +215,7 @@ export default function EmployeesPage() {
 
   const handlePreviewCsv = async () => {
     if (!csvFile) return;
-    setError(null);
+    dismissError();
     const fd = new FormData();
     fd.append("file", csvFile);
     try {
@@ -204,6 +232,7 @@ export default function EmployeesPage() {
 
   const handleConfirmCsv = async () => {
     if (!csvFile) return;
+    dismissError();
     const fd = new FormData();
     fd.append("file", csvFile);
     try {
@@ -211,6 +240,7 @@ export default function EmployeesPage() {
       setShowImport(false);
       setCsvFile(null);
       setImportPreview(null);
+      setNotice("Employees imported successfully.");
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "CSV import failed");
@@ -219,16 +249,12 @@ export default function EmployeesPage() {
 
   return (
     <AppShell title="Employee Directory" subtitle={`${total} employees in organization`}>
-      {error && (
-        <div className="mb-4 p-3 rounded bg-red-50 border border-red-200 text-xs text-red-800">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="mb-4 p-3 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-          {notice}
-        </div>
-      )}
+      <AlertBanners
+        error={error}
+        notice={notice}
+        onDismissError={dismissError}
+        onDismissNotice={dismissNotice}
+      />
 
       {/* Toolbar */}
       <div className="bg-white rounded-lg border border-[#D5CDBD] p-4 mb-6 flex flex-wrap items-center justify-between gap-3">

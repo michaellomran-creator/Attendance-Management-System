@@ -108,18 +108,22 @@ def get_dashboard_metrics(
     emp_ids = {e.id for e in active_employees}
     total_active = len(active_employees)
 
-    sessions_today = (
+    trend_start = today - timedelta(days=6)
+    trend_sessions = (
         db.execute(
             select(AttendanceSession).where(
                 AttendanceSession.organization_id == auth.organization_id,
-                AttendanceSession.work_date == today,
+                AttendanceSession.work_date >= trend_start,
+                AttendanceSession.work_date <= today,
             )
         )
         .scalars()
         .all()
     )
     if scoped_depts is not None:
-        sessions_today = [s for s in sessions_today if s.employee_id in emp_ids]
+        trend_sessions = [s for s in trend_sessions if s.employee_id in emp_ids]
+
+    sessions_today = [s for s in trend_sessions if s.work_date == today]
 
     present_emp_ids = {s.employee_id for s in sessions_today}
     late_emp_ids = {s.employee_id for s in sessions_today if s.is_late}
@@ -128,18 +132,19 @@ def get_dashboard_metrics(
         [s for s in sessions_today if s.status == "incomplete"]
     )
 
-    open_breaks = (
-        db.execute(
-            select(BreakRecord).where(
-                BreakRecord.organization_id == auth.organization_id,
-                BreakRecord.is_open.is_(True),
-            )
-        )
-        .scalars()
-        .all()
+    open_breaks_query = select(func.count(BreakRecord.id)).where(
+        BreakRecord.organization_id == auth.organization_id,
+        BreakRecord.is_open.is_(True),
     )
     if scoped_depts is not None:
-        open_breaks = [b for b in open_breaks if b.employee_id in emp_ids]
+        if not emp_ids:
+            open_breaks_count = 0
+        else:
+            open_breaks_count = db.execute(
+                open_breaks_query.where(BreakRecord.employee_id.in_(emp_ids))
+            ).scalar_one()
+    else:
+        open_breaks_count = db.execute(open_breaks_query).scalar_one()
 
     approved_leaves = (
         db.execute(
@@ -162,22 +167,6 @@ def get_dashboard_metrics(
     absent_today = max(
         0, total_active - len(present_emp_ids | leave_emp_ids)
     )
-
-    # 7-day trend
-    trend_start = today - timedelta(days=6)
-    trend_sessions = (
-        db.execute(
-            select(AttendanceSession).where(
-                AttendanceSession.organization_id == auth.organization_id,
-                AttendanceSession.work_date >= trend_start,
-                AttendanceSession.work_date <= today,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if scoped_depts is not None:
-        trend_sessions = [s for s in trend_sessions if s.employee_id in emp_ids]
 
     daily_trend = []
     for offset in range(7):
@@ -224,7 +213,7 @@ def get_dashboard_metrics(
         absent_today=absent_today,
         late_today=len(late_emp_ids),
         currently_working=currently_working,
-        currently_on_break=len(open_breaks),
+        currently_on_break=open_breaks_count,
         incomplete_attendance=incomplete_count,
         approved_leave_today=len(leave_emp_ids),
         daily_trend=daily_trend,
@@ -308,38 +297,76 @@ def list_attendance_sessions(
         .scalars()
         .all()
     )
-    employees = {
-        e.id: e
-        for e in db.execute(
-            select(Employee).where(Employee.organization_id == auth.organization_id)
-        )
-        .scalars()
-        .all()
+    if not rows:
+        return []
+
+    emp_ids = {s.employee_id for s in rows}
+    shift_ids = {s.shift_id for s in rows if s.shift_id is not None}
+    loc_ids = {s.location_id for s in rows if s.location_id is not None}
+
+    employees = (
+        {
+            e.id: e
+            for e in db.execute(
+                select(Employee).where(
+                    Employee.organization_id == auth.organization_id,
+                    Employee.id.in_(emp_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if emp_ids
+        else {}
+    )
+    dept_ids = {
+        e.department_id for e in employees.values() if e.department_id is not None
     }
-    departments = {
-        d.id: d.name
-        for d in db.execute(
-            select(Department).where(Department.organization_id == auth.organization_id)
-        )
-        .scalars()
-        .all()
-    }
-    shifts = {
-        s.id: s.name
-        for s in db.execute(
-            select(Shift).where(Shift.organization_id == auth.organization_id)
-        )
-        .scalars()
-        .all()
-    }
-    locations = {
-        l.id: l.name
-        for l in db.execute(
-            select(Location).where(Location.organization_id == auth.organization_id)
-        )
-        .scalars()
-        .all()
-    }
+    departments = (
+        {
+            d.id: d.name
+            for d in db.execute(
+                select(Department).where(
+                    Department.organization_id == auth.organization_id,
+                    Department.id.in_(dept_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if dept_ids
+        else {}
+    )
+    shifts = (
+        {
+            s.id: s.name
+            for s in db.execute(
+                select(Shift).where(
+                    Shift.organization_id == auth.organization_id,
+                    Shift.id.in_(shift_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if shift_ids
+        else {}
+    )
+    locations = (
+        {
+            l.id: l.name
+            for l in db.execute(
+                select(Location).where(
+                    Location.organization_id == auth.organization_id,
+                    Location.id.in_(loc_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if loc_ids
+        else {}
+    )
     return [
         _serialize_session(s, employees, departments, shifts, locations) for s in rows
     ]

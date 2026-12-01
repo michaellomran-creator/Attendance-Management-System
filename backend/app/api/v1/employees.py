@@ -28,6 +28,7 @@ from app.services.employee_service import (
     create_employee,
     preview_csv_import,
     serialize_employee,
+    serialize_employees_batch,
     validate_employee_org_refs,
 )
 
@@ -84,7 +85,7 @@ def list_employees(
     )
 
     return EmployeeListResponse(
-        items=[serialize_employee(db, e) for e in rows],
+        items=serialize_employees_batch(db, rows),
         total=total,
         page=page,
         page_size=page_size,

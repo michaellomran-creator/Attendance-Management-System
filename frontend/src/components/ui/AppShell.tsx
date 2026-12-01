@@ -21,7 +21,6 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
-import { apiFetch } from "@/lib/api";
 
 interface NavItem {
   label: string;
@@ -95,33 +94,63 @@ const NAV_ITEMS: NavItem[] = [
 export function AppShell({
   title,
   subtitle,
+  requirePlatformAdmin = false,
   children,
 }: {
   title: string;
   subtitle?: string;
+  requirePlatformAdmin?: boolean;
   children: React.ReactNode;
 }) {
-  const { user, loading, logout, hasPermission } = useAuth();
+  const {
+    user,
+    loading,
+    unreadNotifications,
+    refreshUnreadNotifications,
+    logout,
+    hasPermission,
+  } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [signingOut, setSigningOut] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) {
-      router.push("/login");
+      router.replace("/login");
+      return;
     }
-  }, [loading, user, router]);
+    if (!loading && user && requirePlatformAdmin && !user.is_platform_admin) {
+      router.replace("/dashboard");
+      return;
+    }
+    if (!loading && user && !requirePlatformAdmin && user.is_platform_admin) {
+      router.replace("/platform");
+    }
+  }, [loading, user, requirePlatformAdmin, router]);
 
   useEffect(() => {
     if (user && !user.is_platform_admin) {
-      apiFetch<{ is_read: boolean }[]>("/notifications")
-        .then((items) => setUnreadCount(items.filter((i) => !i.is_read).length))
-        .catch(() => {});
+      void refreshUnreadNotifications();
     }
-  }, [user]);
+  }, [user, refreshUnreadNotifications]);
 
-  if (loading || !user) {
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logout();
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  if (
+    loading ||
+    !user ||
+    (requirePlatformAdmin && !user.is_platform_admin) ||
+    (!requirePlatformAdmin && user.is_platform_admin)
+  ) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F4F1EA]">
         <div className="text-sm font-medium text-[#0F3D3E]">Loading workspace...</div>
@@ -212,7 +241,7 @@ export function AppShell({
         </nav>
 
         <div className="p-4 border-t border-[#1A5658] bg-[#0A2B2C]">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-white truncate">
                 {user.full_name}
@@ -222,9 +251,11 @@ export function AppShell({
               </div>
             </div>
             <button
-              onClick={logout}
-              title="Sign out"
-              className="p-2 rounded-md text-[#B8D0D0] hover:text-white hover:bg-[#165254]"
+              type="button"
+              onClick={() => void handleSignOut()}
+              disabled={signingOut}
+              aria-label="Log out"
+              className="p-2 rounded-md text-[#B8D0D0] hover:text-white hover:bg-[#165254] disabled:opacity-50 cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -234,26 +265,27 @@ export function AppShell({
 
       {/* Main Content Area — Sand Putty (30%) */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-[#D5CDBD] px-4 lg:px-8 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <header className="h-16 bg-white border-b border-[#D5CDBD] px-4 lg:px-8 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
             <button
+              type="button"
               onClick={() => setSidebarOpen(true)}
               className="lg:hidden p-2 rounded-md text-[#0F3D3E] hover:bg-[#F4F1EA]"
               aria-label="Open navigation"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div>
-              <h1 className="text-lg font-semibold text-[#0F3D3E] leading-tight">
+            <div className="min-w-0">
+              <h1 className="text-lg font-semibold text-[#0F3D3E] leading-tight truncate">
                 {title}
               </h1>
               {subtitle && (
-                <p className="text-xs text-[#546A6B]">{subtitle}</p>
+                <p className="text-xs text-[#546A6B] truncate">{subtitle}</p>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3 shrink-0">
             {user.organization_timezone && (
               <span className="hidden sm:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded bg-[#F4F1EA] text-[#0F3D3E] border border-[#D5CDBD]">
                 <Building2 className="w-3.5 h-3.5" />
@@ -267,13 +299,22 @@ export function AppShell({
                 title="Notifications"
               >
                 <Bell className="w-5 h-5" />
-                {unreadCount > 0 && (
+                {unreadNotifications > 0 && (
                   <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-[#FFD400] text-[#0F3D3E] text-[10px] font-bold flex items-center justify-center">
-                    {unreadCount}
+                    {unreadNotifications}
                   </span>
                 )}
               </Link>
             )}
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              disabled={signingOut}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#D5CDBD] bg-[#F4F1EA] text-[#0F3D3E] text-xs font-semibold hover:bg-[#E7E0D2] disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>{signingOut ? "Signing out..." : "Sign Out"}</span>
+            </button>
           </div>
         </header>
 

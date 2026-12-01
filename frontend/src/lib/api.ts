@@ -25,48 +25,84 @@ export function setStoredTokens(access: string, refresh: string) {
   localStorage.setItem("noram_refresh_token", refresh);
 }
 
+export const AUTH_CLEARED_EVENT = "noram:auth-cleared";
+
+function notifyAuthCleared(reason = "refresh_failed") {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(AUTH_CLEARED_EVENT, { detail: { reason } })
+  );
+}
+
 export function clearStoredTokens() {
+  if (typeof window === "undefined") return;
   localStorage.removeItem("noram_access_token");
   localStorage.removeItem("noram_refresh_token");
+  sessionStorage.removeItem("noram_user_profile");
 }
+
+let activeRefreshPromise: Promise<string | null> | null = null;
 
 async function tryRefresh(): Promise<string | null> {
+  if (activeRefreshPromise) {
+    return activeRefreshPromise;
+  }
   const { refresh } = getStoredTokens();
   if (!refresh) return null;
-  try {
-    const res = await fetch(`${API_BASE}/auth/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: refresh }),
-    });
-    if (!res.ok) {
-      clearStoredTokens();
+
+  const attemptedRefresh = refresh;
+  activeRefreshPromise = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: attemptedRefresh }),
+      });
+      if (!res.ok) {
+        // Only clear credentials and notify listeners if a newer login has not replaced this refresh token.
+        if (getStoredTokens().refresh === attemptedRefresh) {
+          clearStoredTokens();
+          notifyAuthCleared("refresh_rejected");
+        }
+        return null;
+      }
+      const data = await res.json();
+      // Guard against resurrecting a session if the user logged out or switched accounts while refresh was in flight.
+      if (getStoredTokens().refresh !== attemptedRefresh) {
+        return null;
+      }
+      setStoredTokens(data.access_token, data.refresh_token);
+      return data.access_token as string;
+    } catch {
       return null;
+    } finally {
+      activeRefreshPromise = null;
     }
-    const data = await res.json();
-    setStoredTokens(data.access_token, data.refresh_token);
-    return data.access_token;
-  } catch {
-    return null;
-  }
+  })();
+
+  return activeRefreshPromise;
 }
 
-export async function apiFetch<T>(
+async function fetchWithAuth(
   path: string,
   options: RequestInit & { skipAuth?: boolean; terminalToken?: string } = {}
-): Promise<T> {
+): Promise<Response> {
   const { skipAuth, terminalToken, headers, ...rest } = options;
   const reqHeaders = new Headers(headers);
 
-  if (!(rest.body instanceof FormData) && !reqHeaders.has("Content-Type")) {
+  if (!(rest.body instanceof FormData) && !reqHeaders.has("Content-Type") && rest.body !== undefined) {
+    reqHeaders.set("Content-Type", "application/json");
+  } else if (!(rest.body instanceof FormData) && !reqHeaders.has("Content-Type") && !terminalToken) {
     reqHeaders.set("Content-Type", "application/json");
   }
 
+  let sentAccess: string | null = null;
   if (terminalToken) {
     reqHeaders.set("X-Terminal-Token", terminalToken);
   } else if (!skipAuth) {
     const { access } = getStoredTokens();
     if (access) {
+      sentAccess = access;
       reqHeaders.set("Authorization", `Bearer ${access}`);
     }
   }
@@ -77,6 +113,11 @@ export async function apiFetch<T>(
   });
 
   if (res.status === 401 && !skipAuth && !terminalToken) {
+    // Do not refresh or clear credentials if a newer login/logout already replaced the token sent with this request.
+    if (sentAccess && getStoredTokens().access !== sentAccess) {
+      return res;
+    }
+    const hadRefresh = Boolean(getStoredTokens().refresh);
     const newAccess = await tryRefresh();
     if (newAccess) {
       reqHeaders.set("Authorization", `Bearer ${newAccess}`);
@@ -84,8 +125,21 @@ export async function apiFetch<T>(
         ...rest,
         headers: reqHeaders,
       });
+    } else if (!hadRefresh && sentAccess && getStoredTokens().access === sentAccess) {
+      // Stale access token with no refresh token remaining
+      clearStoredTokens();
+      notifyAuthCleared("missing_refresh_token");
     }
   }
+
+  return res;
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit & { skipAuth?: boolean; terminalToken?: string } = {}
+): Promise<T> {
+  const res = await fetchWithAuth(path, options);
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
@@ -107,10 +161,7 @@ export async function apiFetch<T>(
 }
 
 export async function apiDownload(path: string, filename: string): Promise<void> {
-  const { access } = getStoredTokens();
-  const res = await fetch(`${API_BASE}${path}`, {
-    headers: access ? { Authorization: `Bearer ${access}` } : {},
-  });
+  const res = await fetchWithAuth(path);
   if (!res.ok) {
     throw new ApiError("Failed to download file", res.status);
   }

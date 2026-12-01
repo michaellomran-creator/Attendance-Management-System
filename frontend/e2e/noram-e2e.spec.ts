@@ -31,15 +31,22 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
 
     // Expanding Admin panel shows ~80% / ~20% while keeping Employee panel visible
     await page.getByLabel("Email address").click();
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(420);
     const expandedAdminBox = await adminSection.boundingBox();
     const compressedEmpBox = await employeeSection.boundingBox();
     expect(expandedAdminBox!.width).toBeGreaterThan(compressedEmpBox!.width * 3);
     await expect(page.getByText("Open Portal")).toBeVisible();
 
+    // Switching directly from compressed Employee card to expanded Employee portal works smoothly
+    await page.getByText("Open Portal").click();
+    await page.waitForTimeout(420);
+    const expandedEmpBox = await employeeSection.boundingBox();
+    const compressedAdminBox = await adminSection.boundingBox();
+    expect(expandedEmpBox!.width).toBeGreaterThan(compressedAdminBox!.width * 3);
+
     // Reset back to 50/50
     await page.getByRole("button", { name: "50/50 View" }).click();
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(420);
     const resetEmpBox = await employeeSection.boundingBox();
     const resetAdminBox = await adminSection.boundingBox();
     expect(Math.abs(resetEmpBox!.width - resetAdminBox!.width)).toBeLessThan(20);
@@ -271,5 +278,326 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await page.goto(`/terminal?token=${encodeURIComponent(hrTerminalToken)}`);
     await expect(page.getByText("HR PC").first()).toBeVisible();
     await expect(page).not.toHaveURL(/token=/);
+  });
+
+  test("Platform Admin sign-out, clean login on Back, session refresh, auto-dismissing notices, and low request overhead", async ({
+    page,
+    request,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    const apiCallsAfterLogin: string[] = [];
+    let trackingCalls = false;
+    page.on("request", (req) => {
+      if (trackingCalls && req.url().startsWith(API_BASE)) {
+        apiCallsAfterLogin.push(new URL(req.url()).pathname);
+      }
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    await page.getByLabel("Email address").fill(PLATFORM_EMAIL);
+    await page.getByLabel("Password", { exact: true }).fill(PLATFORM_PASS);
+
+    trackingCalls = true;
+    const t0 = Date.now();
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/platform/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+    const loginToConsoleMs = Date.now() - t0;
+    trackingCalls = false;
+
+    expect(loginToConsoleMs).toBeLessThan(5000);
+    // Initial Platform Console load should only fetch login + analytics + organizations (no eager users/settings/audit/me/notifications)
+    expect(apiCallsAfterLogin).not.toContain("/api/v1/platform/users");
+    expect(apiCallsAfterLogin).not.toContain("/api/v1/platform/settings");
+    expect(apiCallsAfterLogin).not.toContain("/api/v1/platform/audit-logs");
+    expect(apiCallsAfterLogin).not.toContain("/api/v1/auth/me");
+    expect(apiCallsAfterLogin).not.toContain("/api/v1/notifications");
+
+    // 1. Navigating Back to / must show clean unpopulated form with NO "Signed in as" or "Open" banner
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByText(`Signed in as ${PLATFORM_EMAIL}`)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open", exact: true })).toHaveCount(0);
+    await expect(page.getByLabel("Email address")).toHaveValue("");
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+
+    // 2. Navigating forward / reloading /platform preserves legitimate authenticated session
+    await page.goto("/platform");
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+
+    // 3. Notifications: manual dismissal AND automatic dismissal (~4s) on Platform Settings
+    await page.getByRole("button", { name: "Platform Settings" }).click();
+    await page.getByRole("button", { name: "Save Platform Settings" }).click();
+    const noticeBanner = page.getByRole("status");
+    await expect(noticeBanner).toContainText("Platform settings updated.");
+
+    await page.getByRole("button", { name: "Dismiss notification" }).click();
+    await expect(noticeBanner).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Save Platform Settings" }).click();
+    await expect(noticeBanner).toContainText("Platform settings updated.");
+    await expect(noticeBanner).toHaveCount(0, { timeout: 6500 });
+
+    // 4. Visible Sign Out button revokes session & prevents Back button from restoring usable console
+    const refreshToken = await page.evaluate(() =>
+      localStorage.getItem("noram_refresh_token")
+    );
+    expect(refreshToken).toBeTruthy();
+
+    const signOutBtn = page.getByRole("button", { name: "Sign Out" });
+    await expect(signOutBtn).toBeVisible();
+    await signOutBtn.click();
+
+    await expect(page).toHaveURL(/\/login/);
+    const postLogoutStorage = await page.evaluate(() => ({
+      access: localStorage.getItem("noram_access_token"),
+      refresh: localStorage.getItem("noram_refresh_token"),
+      profile: sessionStorage.getItem("noram_user_profile"),
+    }));
+    expect(postLogoutStorage.access).toBeNull();
+    expect(postLogoutStorage.refresh).toBeNull();
+    expect(postLogoutStorage.profile).toBeNull();
+
+    const refreshRes = await request.post(`${API_BASE}/auth/refresh`, {
+      data: { refresh_token: refreshToken },
+    });
+    expect(refreshRes.status()).toBe(401);
+
+    // Browser Back must not restore Platform Console (logout replaced /platform with /login)
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toHaveCount(0);
+    await expect(page.getByText(`Signed in as ${PLATFORM_EMAIL}`)).toHaveCount(0);
+
+    // Direct navigation to /platform while signed out must redirect to /login
+    await page.goto("/platform");
+    await expect(page).toHaveURL(/\/login/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toHaveCount(0);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("A & B: Multi-page browser Back navigation after logout blocks Platform Admin and Org Admin dashboards", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // A. Platform Admin: visit /platform -> /settings (redirects to /platform, leaving history entry) -> Sign Out -> Back
+    await page.goto("/login");
+    await page.getByPlaceholder("name@organization.com").fill(PLATFORM_EMAIL);
+    await page.getByPlaceholder("••••••••").fill(PLATFORM_PASS);
+    await page.getByRole("button", { name: "Sign In" }).click();
+    await expect(page).toHaveURL(/\/platform/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+
+    await page.goto("/platform?view=audit");
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "Sign Out" }).click();
+    await expect(page).toHaveURL(/\/login/);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/login/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toHaveCount(0);
+
+    // B. Organization Admin: /dashboard -> /employees -> /settings -> Sign Out -> repeated Back
+    await page.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
+    await page.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In" }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+    await expect(
+      page.getByRole("heading", { name: "Workforce Attendance Overview" })
+    ).toBeVisible();
+
+    await page.getByRole("link", { name: "Employees" }).click();
+    await expect(page).toHaveURL(/\/employees/);
+    await expect(
+      page.getByRole("heading", { name: "Employee Directory" })
+    ).toBeVisible();
+
+    await page.getByRole("link", { name: "Organization Settings" }).click();
+    await expect(page).toHaveURL(/\/settings/);
+    await expect(
+      page.getByRole("heading", { name: "Organization Settings" })
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "Sign Out" }).click();
+    await expect(page).toHaveURL(/\/login/);
+
+    // Repeated browser Back steps across previous protected routes must never expose dashboard UI
+    await page.goBack();
+    await expect(page).toHaveURL(/\/login/);
+    await expect(page.getByRole("heading", { name: "Employee Directory" })).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Workforce Attendance Overview" })
+    ).toHaveCount(0);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/login/);
+    await expect(
+      page.getByRole("heading", { name: "Workforce Attendance Overview" })
+    ).toHaveCount(0);
+  });
+
+  test("C: Failed token refresh clears React auth state and redirects immediately to /login", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/login");
+    await page.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
+    await page.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In" }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    await page.route("**/api/v1/employees**", async (route) => {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Token expired" }),
+      });
+    });
+    await page.route("**/api/v1/auth/refresh", async (route) => {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Refresh token revoked" }),
+      });
+    });
+
+    await page.getByRole("link", { name: "Employees" }).click();
+
+    await expect(page).toHaveURL(/\/login/);
+    const storageState = await page.evaluate(() => ({
+      access: localStorage.getItem("noram_access_token"),
+      refresh: localStorage.getItem("noram_refresh_token"),
+      profile: sessionStorage.getItem("noram_user_profile"),
+    }));
+    expect(storageState.access).toBeNull();
+    expect(storageState.refresh).toBeNull();
+    expect(storageState.profile).toBeNull();
+    await expect(page.getByRole("heading", { name: "Employee Directory" })).toHaveCount(0);
+  });
+
+  test("D: Cross-tab account switching and logout synchronize across tabs immediately", async ({
+    context,
+  }) => {
+    const pageA = await context.newPage();
+    await pageA.setViewportSize({ width: 1280, height: 800 });
+    await pageA.goto("/login");
+    await pageA.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
+    await pageA.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
+    await pageA.getByRole("button", { name: "Sign In" }).click();
+    await expect(pageA).toHaveURL(/\/dashboard/);
+    await expect(pageA.getByText("Grand Horizon Hotel").first()).toBeVisible();
+    await expect(pageA.getByText("Horizon Admin").first()).toBeVisible();
+
+    const pageB = await context.newPage();
+    await pageB.setViewportSize({ width: 1280, height: 800 });
+    await pageB.goto("/login");
+    await pageB.getByPlaceholder("name@organization.com").fill("admin@betaclinic.example.com");
+    await pageB.getByPlaceholder("••••••••").fill("BetaAdmin!2026");
+    await pageB.getByRole("button", { name: "Sign In" }).click();
+    await expect(pageB).toHaveURL(/\/dashboard/);
+    await expect(pageB.getByText("Beta Care Clinic").first()).toBeVisible();
+
+    // Tab A must synchronize to Beta Care Clinic (Beta Admin) via storage event + /auth/me
+    await expect(pageA.getByText("Beta Care Clinic").first()).toBeVisible();
+    await expect(pageA.getByText("Beta Admin").first()).toBeVisible();
+    await expect(pageA.getByText("Horizon Admin")).toHaveCount(0);
+
+    // Signing out in Tab B must immediately sign out Tab A as well
+    await pageB.getByRole("button", { name: "Sign Out" }).click();
+    await expect(pageB).toHaveURL(/\/login/);
+    await expect(pageA).toHaveURL(/\/login/);
+
+    await pageA.close();
+    await pageB.close();
+  });
+
+  test("E: Delayed in-flight /auth/me cannot overwrite or clear a newer login", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // Start with an authenticated Org Admin session, then navigate to /
+    await page.goto("/login");
+    await page.getByPlaceholder("name@organization.com").fill("admin@horizon.example.com");
+    await page.getByPlaceholder("••••••••").fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In" }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    const staleOrgProfile = await page.evaluate(() =>
+      sessionStorage.getItem("noram_user_profile")
+    );
+    expect(staleOrgProfile).toContain("admin@horizon.example.com");
+
+    let releaseDelayedAuthMe!: () => void;
+    const delayedAuthMeGate = new Promise<void>((resolve) => {
+      releaseDelayedAuthMe = resolve;
+    });
+    let markAuthMeStarted!: () => void;
+    const authMeStarted = new Promise<void>((resolve) => {
+      markAuthMeStarted = resolve;
+    });
+
+    await page.route("**/api/v1/auth/me", async (route) => {
+      markAuthMeStarted();
+      await delayedAuthMeGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: staleOrgProfile!,
+      });
+    });
+
+    await page.goto("/");
+    await authMeStarted;
+
+    // While old /auth/me (returning Horizon Org Admin) is stalled in-flight, sign in as Platform Admin
+    await page.getByLabel("Email address").fill(PLATFORM_EMAIL);
+    await page.getByLabel("Password", { exact: true }).fill(PLATFORM_PASS);
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/platform/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+
+    // Release the stale 200 /auth/me response — Platform Admin session must NOT be overwritten
+    releaseDelayedAuthMe();
+    await page.waitForLoadState("networkidle");
+
+    await expect(page).toHaveURL(/\/platform/);
+    await expect(
+      page.getByRole("heading", { name: "Platform Owner Console" })
+    ).toBeVisible();
+    const activeState = await page.evaluate(() => ({
+      access: localStorage.getItem("noram_access_token"),
+      profileRaw: sessionStorage.getItem("noram_user_profile"),
+    }));
+    expect(activeState.access).toBeTruthy();
+    expect(activeState.profileRaw).toContain(PLATFORM_EMAIL);
   });
 });

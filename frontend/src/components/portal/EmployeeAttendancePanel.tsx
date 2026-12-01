@@ -76,7 +76,7 @@ function formatRecordedTime(isoUtc: string, timeZone: string): string {
   }
 }
 
-export function EmployeeAttendancePanel({
+export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePanel({
   initialOrgSlug,
   initialTerminalToken = "",
   isExpanded,
@@ -335,7 +335,11 @@ export function EmployeeAttendancePanel({
       onClick={onActivate}
       className="h-full w-full bg-[#0E3A38] text-white p-6 sm:p-8 lg:p-10 flex flex-col justify-center"
     >
-      <div className={`w-full mx-auto transition-all ${isExpanded ? "max-w-xl" : "max-w-md"}`}>
+      <div
+        className={`w-full mx-auto transition-[max-width] duration-300 ease-out ${
+          isExpanded ? "max-w-xl" : "max-w-md"
+        }`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#165250] border border-[#246E6A] text-[#FFD400] text-xs font-medium">
             <UserCheck className="w-3.5 h-3.5" />
@@ -603,4 +607,4 @@ export function EmployeeAttendancePanel({
       </div>
     </div>
   );
-}
+});

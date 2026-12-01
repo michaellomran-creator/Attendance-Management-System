@@ -79,10 +79,16 @@ def list_correction_requests(
         .scalars()
         .all()
     )
+    if not rows:
+        return []
+    emp_ids = {r.employee_id for r in rows}
     employees = {
         e.id: e
         for e in db.execute(
-            select(Employee).where(Employee.organization_id == auth.organization_id)
+            select(Employee).where(
+                Employee.organization_id == auth.organization_id,
+                Employee.id.in_(emp_ids),
+            )
         )
         .scalars()
         .all()
