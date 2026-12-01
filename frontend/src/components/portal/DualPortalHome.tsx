@@ -291,17 +291,30 @@ export function DualPortalHome({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[#C3DCDA]">
-              <span className="inline-flex items-center gap-1.5">
+              <a
+                href="mailto:noramdigitalsolutions@gmail.com"
+                className="inline-flex items-center gap-1.5 hover:text-white transition-colors"
+              >
                 <Mail className="w-3.5 h-3.5 text-[#FFD400]" />
-                support@noramdigitalsolutions.example
-              </span>
-              <span className="inline-flex items-center gap-1.5">
+                <span>noramdigitalsolutions@gmail.com</span>
+              </a>
+              <a
+                href="tel:+251955915370"
+                className="inline-flex items-center gap-1.5 hover:text-white transition-colors"
+              >
                 <Phone className="w-3.5 h-3.5 text-[#FFD400]" />
-                +251 11 000 0000
-              </span>
+                <span>+251 95 591 5370</span>
+              </a>
+              <a
+                href="tel:+251963045071"
+                className="inline-flex items-center gap-1.5 hover:text-white transition-colors"
+              >
+                <Phone className="w-3.5 h-3.5 text-[#FFD400]" />
+                <span>+251 96 304 5071</span>
+              </a>
               <span className="inline-flex items-center gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-[#FFD400]" />
-                Addis Ababa, Ethiopia
+                <span>Bahir Dar, Ethiopia</span>
               </span>
             </div>
           </div>
