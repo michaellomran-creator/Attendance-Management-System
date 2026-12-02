@@ -921,4 +921,118 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
       .filter({ hasText: "2026-12-10 – 2026-12-12" });
     await expect(reloadedRow.getByText("Approved")).toBeVisible();
   });
+
+  test("I: Employee Portal displays dynamic organization name, live org clock below timezone, bolder terminal badge, and safe fallbacks", async ({
+    page,
+    request,
+  }) => {
+    const horizonLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@horizon.example.com", password: "HorizonAdmin!2026" },
+    });
+    expect(horizonLogin.status()).toBe(200);
+    const horizonJwt = (await horizonLogin.json()).access_token as string;
+    const horizonTermRes = await request.post(`${API_BASE}/terminals`, {
+      headers: { Authorization: `Bearer ${horizonJwt}` },
+      data: { name: "Horizon Clock Desk", device_identifier: "HORIZON-CLOCK-1" },
+    });
+    expect(horizonTermRes.status()).toBe(201);
+    const horizonTermToken = (await horizonTermRes.json()).terminal_token as string;
+
+    const betaLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@betaclinic.example.com", password: "BetaAdmin!2026" },
+    });
+    expect(betaLogin.status()).toBe(200);
+    const betaJwt = (await betaLogin.json()).access_token as string;
+    const betaTermRes = await request.post(`${API_BASE}/terminals`, {
+      headers: { Authorization: `Bearer ${betaJwt}` },
+      data: { name: "Beta Clock Desk", device_identifier: "BETA-CLOCK-1" },
+    });
+    expect(betaTermRes.status()).toBe(201);
+    const betaTermToken = (await betaTermRes.json()).terminal_token as string;
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    // Authorize Horizon terminal via UI
+    await page.getByLabel("Organization Terminal Token").fill(horizonTermToken);
+    await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
+
+    const heading = page.getByTestId("portal-organization-heading");
+    await expect(heading).toHaveText("Grand Horizon Hotel");
+    await expect(heading).not.toContainText("NORAM Digital Solutions");
+
+    // Verify bolder Employee Attendance Terminal badge
+    const badge = page.getByTestId("portal-terminal-badge");
+    await expect(badge).toContainText("Employee Attendance Terminal");
+    const badgeFontWeight = await badge.evaluate((el) =>
+      Number(window.getComputedStyle(el).fontWeight)
+    );
+    expect(badgeFontWeight).toBeGreaterThanOrEqual(600);
+
+    // Verify live clock appears directly beneath timezone label and ticks cleanly
+    const tzLabel = page.getByTestId("portal-organization-timezone");
+    const liveClock = page.getByTestId("portal-live-clock");
+    const liveTime = page.getByTestId("portal-live-clock-time");
+    const liveDate = page.getByTestId("portal-live-clock-date");
+    await expect(tzLabel).toHaveText("Africa/Addis_Ababa");
+    await expect(liveClock).toBeVisible();
+    await expect(liveTime).toHaveText(/\d{1,2}:\d{2}:\d{2}/);
+    await expect(liveDate).toHaveText(/[A-Za-z]+, [A-Za-z]+ \d{1,2}, \d{4}/);
+
+    const tzBox = await tzLabel.boundingBox();
+    const clockBox = await liveClock.boundingBox();
+    expect(tzBox).not.toBeNull();
+    expect(clockBox).not.toBeNull();
+    expect(clockBox!.y).toBeGreaterThanOrEqual(tzBox!.y + tzBox!.height - 1);
+
+    const firstReading = (await liveTime.textContent())!.trim();
+    await page.waitForTimeout(1300);
+    const secondReading = (await liveTime.textContent())!.trim();
+    expect(secondReading).not.toEqual(firstReading);
+
+    // Responsive check on 390px mobile viewport
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(heading).toBeVisible();
+    await expect(badge).toBeVisible();
+    await expect(liveTime).toBeVisible();
+    const hasMobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
+    );
+    expect(hasMobileOverflow).toBe(false);
+
+    // Switch terminal token to Beta Care Clinic -> portal heading updates dynamically
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate((token) => {
+      localStorage.setItem("noram_terminal_token", token);
+    }, betaTermToken);
+    await page.reload();
+    await expect(page.getByTestId("portal-organization-heading")).toHaveText("Beta Care Clinic");
+    await expect(page.getByTestId("portal-organization-timezone")).toHaveText("Africa/Addis_Ababa");
+    await expect(page.getByTestId("portal-live-clock-time")).toHaveText(/\d{1,2}:\d{2}:\d{2}/);
+
+    // Blank organization_name fallback -> safe neutral heading "Employee Attendance Terminal"
+    await page.route("**/api/v1/attendance/portal/context*", async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      await route.fulfill({
+        response,
+        json: { ...json, organization_name: "   " },
+      });
+    });
+    await page.reload();
+    await expect(page.getByTestId("portal-organization-heading")).toHaveText(
+      "Employee Attendance Terminal"
+    );
+    await page.unroute("**/api/v1/attendance/portal/context*");
+
+    // Unauthorized/invalid terminal token must fail and never leak org name
+    await page.evaluate(() => {
+      localStorage.setItem("noram_terminal_token", "ntk_invalid_terminal_token");
+    });
+    await page.reload();
+    await expect(page.getByTestId("portal-organization-heading")).toHaveText(
+      "Authorized Workstation Attendance"
+    );
+    await expect(page.getByText("Beta Care Clinic")).toHaveCount(0);
+  });
 });

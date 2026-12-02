@@ -667,3 +667,62 @@ def test_null_password_employee_blocked_on_portal_until_admin_sets_password(
         },
     )
     assert ok.status_code == 200, ok.text
+
+
+def test_portal_context_returns_distinct_organization_names_and_enforces_terminal_auth(
+    client: TestClient, db: Session
+) -> None:
+    org_a, org_b, token_a, token_b = _onboard_two_orgs(client, db)
+    term_a = _register_terminal(client, token_a, "Alpha Front", "ALPHA-CTX-1")
+    term_b = _register_terminal(client, token_b, "Beta Front", "BETA-CTX-1")
+
+    res_a = client.get(
+        "/api/v1/attendance/portal/context",
+        headers={"X-Terminal-Token": term_a["terminal_token"]},
+    )
+    assert res_a.status_code == 200, res_a.text
+    payload_a = res_a.json()
+    assert payload_a["organization_name"] == org_a["name"]
+    assert payload_a["organization_slug"] == org_a["slug"]
+    assert payload_a["organization_timezone"] == org_a["timezone"]
+    assert payload_a["terminal_name"] == "Alpha Front"
+    assert payload_a["server_time_utc"]
+
+    res_b = client.get(
+        "/api/v1/attendance/portal/context",
+        headers={"X-Terminal-Token": term_b["terminal_token"]},
+    )
+    assert res_b.status_code == 200, res_b.text
+    payload_b = res_b.json()
+    assert payload_b["organization_name"] == org_b["name"]
+    assert payload_b["organization_slug"] == org_b["slug"]
+    assert payload_b["organization_name"] != payload_a["organization_name"]
+
+    # Cross-org ?org= slug must be blocked with 403
+    cross = client.get(
+        f"/api/v1/attendance/portal/context?org={org_b['slug']}",
+        headers={"X-Terminal-Token": term_a["terminal_token"]},
+    )
+    assert cross.status_code == 403
+
+    # Missing or invalid terminal token must be rejected
+    assert client.get("/api/v1/attendance/portal/context").status_code == 401
+    assert (
+        client.get(
+            "/api/v1/attendance/portal/context",
+            headers={"X-Terminal-Token": "ntk_invalid_token_123"},
+        ).status_code
+        == 401
+    )
+
+    # Revoking a terminal blocks subsequent portal context reads
+    revoke_res = client.post(
+        f"/api/v1/terminals/{term_a['id']}/revoke",
+        headers={"Authorization": f"Bearer {token_a}"},
+    )
+    assert revoke_res.status_code == 200, revoke_res.text
+    after_revoke = client.get(
+        "/api/v1/attendance/portal/context",
+        headers={"X-Terminal-Token": term_a["terminal_token"]},
+    )
+    assert after_revoke.status_code == 401

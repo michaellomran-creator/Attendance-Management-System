@@ -6,7 +6,6 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
-  Clock,
   Eye,
   EyeOff,
   KeyRound,
@@ -18,6 +17,8 @@ import {
   UserCheck,
 } from "lucide-react";
 import { ApiError, apiFetch } from "@/lib/api";
+import { resolvePortalOrganizationHeading } from "@/lib/timezone";
+import PortalLiveClock from "./PortalLiveClock";
 
 export interface PortalShiftOption {
   id: string;
@@ -319,7 +320,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
         <h2 className="text-lg font-bold tracking-tight mb-2">Employee Attendance</h2>
         <p className="text-xs text-[#B8D6D4] max-w-[180px] mb-5 leading-relaxed">
           {portalContext
-            ? `${portalContext.organization_name} (${portalContext.terminal_name})`
+            ? `${resolvePortalOrganizationHeading(portalContext.organization_name)} (${portalContext.terminal_name})`
             : "Authorized organization workstation attendance."}
         </p>
         <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FFD400] text-[#0E3A38] text-xs font-semibold">
@@ -340,21 +341,29 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
           isExpanded ? "max-w-xl" : "max-w-md"
         }`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#165250] border border-[#246E6A] text-[#FFD400] text-xs font-medium">
-            <UserCheck className="w-3.5 h-3.5" />
+        <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
+          <span
+            data-testid="portal-terminal-badge"
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#165250] border border-[#246E6A] text-[#FFD400] text-xs font-semibold tracking-wide shadow-sm"
+          >
+            <UserCheck className="w-3.5 h-3.5 shrink-0" />
             Employee Attendance Terminal
           </span>
           {portalContext && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-[#B8D6D4]">
-              <Clock className="w-3.5 h-3.5 text-[#FFD400]" />
-              {portalContext.organization_timezone}
-            </span>
+            <PortalLiveClock
+              timeZone={portalContext.organization_timezone}
+              serverTimeUtc={portalContext.server_time_utc}
+            />
           )}
         </div>
 
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-2">
-          {portalContext ? portalContext.organization_name : "Authorized Workstation Attendance"}
+        <h1
+          data-testid="portal-organization-heading"
+          className="text-2xl sm:text-3xl font-bold tracking-tight mb-2"
+        >
+          {portalContext
+            ? resolvePortalOrganizationHeading(portalContext.organization_name)
+            : "Authorized Workstation Attendance"}
         </h1>
         <p className="text-sm text-[#C3DCDA] mb-6 leading-relaxed">
           {portalContext

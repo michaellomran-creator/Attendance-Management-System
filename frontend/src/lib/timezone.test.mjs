@@ -5,9 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  PORTAL_FALLBACK_HEADING,
+  computeServerTimeOffsetMs,
+  formatPortalClockParts,
   formatTimeInTimezone,
   localInputToUtcIso,
   resolveLocalInputToUtc,
+  resolvePortalOrganizationHeading,
 } from "./timezone.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -123,4 +127,63 @@ test("ambiguous fall-back repeated local times follow deterministic fold=0 (earl
   assert.equal(londonFallBack.isAmbiguousDst, true);
   assert.equal(londonFallBack.errorReason, null);
   assert.equal(londonFallBack.resolvedOffsetLabel, "GMT+1");
+});
+
+test("portal live clock formats organization timezone independently of browser TZ and handles midnight rollover", () => {
+  const sampleUtc = "2026-05-18T21:05:09.000Z";
+  const formatInSubprocess = (browserTz, orgTz) => {
+    const out = execFileSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--input-type=module",
+        "-e",
+        `import { formatPortalClockParts } from ${JSON.stringify(
+          "file://" + tzModulePath.replace(/\\/g, "/")
+        )}; console.log(JSON.stringify(formatPortalClockParts(new Date(${JSON.stringify(
+          sampleUtc
+        )}), ${JSON.stringify(orgTz)})));`,
+      ],
+      { env: { ...process.env, TZ: browserTz }, encoding: "utf8" }
+    );
+    return JSON.parse(out.trim());
+  };
+
+  // In Africa/Addis_Ababa (UTC+3), 21:05:09Z on May 18 is 12:05:09 AM on Tue, May 19, 2026
+  const nyBrowser = formatInSubprocess("America/New_York", "Africa/Addis_Ababa");
+  const tokyoBrowser = formatInSubprocess("Asia/Tokyo", "Africa/Addis_Ababa");
+  assert.deepEqual(nyBrowser, tokyoBrowser);
+  assert.equal(nyBrowser.timeZone, "Africa/Addis_Ababa");
+  assert.match(nyBrowser.time, /^12:05:09\sAM$/);
+  assert.match(nyBrowser.date, /May 19, 2026/);
+
+  // Same instant in UTC stays May 18, 2026 09:05:09 PM
+  const utcClock = formatPortalClockParts(new Date(sampleUtc), "Invalid/Zone_Fallback");
+  assert.equal(utcClock.timeZone, "UTC");
+  assert.match(utcClock.time, /^09:05:09\sPM$/);
+  assert.match(utcClock.date, /May 18, 2026/);
+
+  // Missing timezone falls back cleanly to DEFAULT_ORGANIZATION_TIMEZONE (Africa/Addis_Ababa)
+  const defaultTzClock = formatPortalClockParts(new Date(sampleUtc), "   ");
+  assert.equal(defaultTzClock.timeZone, "Africa/Addis_Ababa");
+  assert.equal(defaultTzClock.time, nyBrowser.time);
+});
+
+test("portal server time offset and organization heading fallback handle missing or blank values safely", () => {
+  const offset = computeServerTimeOffsetMs(
+    "2026-05-18T12:00:05.000Z",
+    Date.parse("2026-05-18T12:00:00.000Z")
+  );
+  assert.equal(offset, 5000);
+  assert.equal(computeServerTimeOffsetMs(null, 1000), 0);
+  assert.equal(computeServerTimeOffsetMs("not-a-timestamp", 1000), 0);
+
+  assert.equal(
+    resolvePortalOrganizationHeading("  Grand Horizon Hotel  "),
+    "Grand Horizon Hotel"
+  );
+  assert.equal(resolvePortalOrganizationHeading(""), PORTAL_FALLBACK_HEADING);
+  assert.equal(resolvePortalOrganizationHeading("   "), PORTAL_FALLBACK_HEADING);
+  assert.equal(resolvePortalOrganizationHeading(null), PORTAL_FALLBACK_HEADING);
+  assert.equal(resolvePortalOrganizationHeading(undefined), PORTAL_FALLBACK_HEADING);
 });

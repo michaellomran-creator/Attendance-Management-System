@@ -266,3 +266,55 @@ export function localInputToUtcIso(
 ): string | null {
   return resolveLocalInputToUtc(dateStr, timeStr, timeZone).utcIso;
 }
+
+export const PORTAL_FALLBACK_HEADING = "Employee Attendance Terminal";
+
+/**
+ * Resolve the authenticated portal heading from the organization name,
+ * falling back to a neutral title when unavailable or blank.
+ */
+export function resolvePortalOrganizationHeading(
+  organizationName?: string | null
+): string {
+  const cleaned = organizationName?.trim();
+  return cleaned || PORTAL_FALLBACK_HEADING;
+}
+
+/**
+ * Compute initial client-to-server clock offset (serverMs - clientMs) from an ISO UTC
+ * timestamp returned when portal context loads. Returns 0 when absent or unparseable.
+ */
+export function computeServerTimeOffsetMs(
+  serverTimeUtc?: string | null,
+  clientNowMs: number = Date.now()
+): number {
+  if (!serverTimeUtc || !Number.isFinite(clientNowMs)) return 0;
+  const parsed = parseTimestamp(serverTimeUtc);
+  if (!parsed) return 0;
+  return parsed.getTime() - clientNowMs;
+}
+
+/**
+ * Format an instant for the employee portal live clock in the organization's
+ * configured IANA timezone, isolated from the browser's local timezone.
+ */
+export function formatPortalClockParts(
+  now: Date,
+  timeZone?: string | null
+): { time: string; date: string; timeZone: string } {
+  const safeTz = resolveSafeTimezone(timeZone);
+  const time = new Intl.DateTimeFormat("en-US", {
+    timeZone: safeTz,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(now);
+  const date = new Intl.DateTimeFormat("en-US", {
+    timeZone: safeTz,
+    weekday: "short",
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  }).format(now);
+  return { time, date, timeZone: safeTz };
+}
