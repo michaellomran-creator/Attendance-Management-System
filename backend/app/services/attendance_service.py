@@ -36,6 +36,7 @@ from app.schemas.attendance import (
     PortalShiftOptionOut,
     TerminalPunchResponse,
 )
+from app.services.audit_service import record_audit_log
 
 
 def _org_zone(tz_name: str) -> ZoneInfo:
@@ -529,6 +530,7 @@ def _ensure_employee_assigned_to_shift(
     employee: Employee,
     shift_id: uuid.UUID,
     target_date: date,
+    for_manager_review: bool = False,
 ) -> Shift:
     shift = db.get(Shift, shift_id)
     if not shift or shift.organization_id != organization_id:
@@ -564,7 +566,12 @@ def _ensure_employee_assigned_to_shift(
         .first()
     )
     if not assignment:
-        raise ForbiddenError("You are not assigned to the selected shift.")
+        msg = (
+            "Employee is not assigned to the selected shift for this work date."
+            if for_manager_review
+            else "You are not assigned to the selected shift."
+        )
+        raise ForbiddenError(msg)
     return shift
 
 
@@ -935,6 +942,271 @@ def perform_check_out(
         break_minutes=open_session.break_minutes,
         net_minutes=open_session.net_minutes,
     )
+
+
+def _build_session_snapshot(session: AttendanceSession) -> dict:
+    """Capture immutable audit snapshot of an AttendanceSession before/after resolution."""
+    return {
+        "work_date": session.work_date.isoformat(),
+        "shift_id": str(session.shift_id) if session.shift_id else None,
+        "check_in_at": _as_utc(session.check_in_at).isoformat(),
+        "check_out_at": _as_utc(session.check_out_at).isoformat()
+        if session.check_out_at is not None
+        else None,
+        "status": session.status,
+        "is_open": session.is_open,
+        "is_late": session.is_late,
+        "late_minutes": session.late_minutes,
+        "is_early_departure": session.is_early_departure,
+        "early_departure_minutes": session.early_departure_minutes,
+        "gross_minutes": session.gross_minutes,
+        "break_minutes": session.break_minutes,
+        "net_minutes": session.net_minutes,
+        "overtime_minutes": session.overtime_minutes,
+        "overtime_approved": session.overtime_approved,
+    }
+
+
+def _load_and_authorize_manager_session(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    session_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+    allowed_department_ids: Optional[set[uuid.UUID]] = None,
+    lock_row: bool = False,
+) -> tuple[AttendanceSession, Employee]:
+    """Load an AttendanceSession and enforce tenant, self-action, and department scope rules."""
+    if lock_row:
+        session = (
+            db.execute(
+                select(AttendanceSession)
+                .where(AttendanceSession.id == session_id)
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            .scalars()
+            .first()
+        )
+    else:
+        session = db.get(AttendanceSession, session_id)
+    if not session or session.organization_id != organization_id:
+        raise NotFoundError("Attendance session not found")
+
+    employee = db.get(Employee, session.employee_id)
+    if not employee or employee.organization_id != organization_id:
+        raise NotFoundError("Employee not found for attendance session")
+
+    if employee.user_id and employee.user_id == actor_user_id:
+        raise ForbiddenError("You cannot resolve or modify your own attendance session.")
+
+    if allowed_department_ids is not None:
+        if not employee.department_id or employee.department_id not in allowed_department_ids:
+            raise ForbiddenError(
+                "Not authorized to manage attendance sessions for this department."
+            )
+
+    return session, employee
+
+
+def resolve_open_session_by_manager(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    session_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+    actor_email: Optional[str],
+    check_out_utc: datetime,
+    reason: str,
+    allowed_department_ids: Optional[set[uuid.UUID]] = None,
+) -> AttendanceSession:
+    """Resolve an employee's open attendance session with an explicit UTC check-out time."""
+    cleaned_reason = reason.strip()
+    if not cleaned_reason:
+        raise ValidationError("Resolution reason is required")
+
+    try:
+        session, employee = _load_and_authorize_manager_session(
+            db,
+            organization_id=organization_id,
+            session_id=session_id,
+            actor_user_id=actor_user_id,
+            allowed_department_ids=allowed_department_ids,
+            lock_row=True,
+        )
+        if not session.is_open:
+            raise ConflictError("Attendance session is already resolved.")
+
+        check_in_utc = _as_utc(session.check_in_at)
+        resolved_out = _as_utc(check_out_utc)
+        if resolved_out < check_in_utc:
+            raise ValidationError("Check-out time cannot be earlier than check-in time.")
+
+        validate_session_breaks_within_window(
+            db,
+            session_id=session.id,
+            check_in_utc=check_in_utc,
+            check_out_utc=resolved_out,
+        )
+
+        original_values = _build_session_snapshot(session)
+        now = datetime.now(timezone.utc)
+        recalculate_attendance_session(
+            db,
+            session=session,
+            check_in_utc=check_in_utc,
+            check_out_utc=resolved_out,
+        )
+        updated_values = _build_session_snapshot(session)
+        db.add(
+            AttendanceEvent(
+                organization_id=organization_id,
+                session_id=session.id,
+                employee_id=employee.id,
+                location_id=session.location_id,
+                event_type="manager_resolution",
+                event_timestamp=now,
+                source="admin_resolution",
+                metadata_json={
+                    "actor_user_id": str(actor_user_id),
+                    "actor_email": actor_email,
+                    "reason": cleaned_reason,
+                    "original_values": original_values,
+                    "updated_values": updated_values,
+                },
+            )
+        )
+        _upsert_daily_summary(
+            db,
+            organization_id=organization_id,
+            employee_id=employee.id,
+            summary_date=session.work_date,
+        )
+        record_audit_log(
+            db,
+            action="attendance_session.resolved",
+            entity_type="attendance_session",
+            entity_id=str(session.id),
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            reason=cleaned_reason,
+            metadata={
+                "employee_id": str(employee.id),
+                "employee_code": employee.employee_code,
+                "original_values": original_values,
+                "updated_values": updated_values,
+            },
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    db.refresh(session)
+    return session
+
+
+def assign_shift_to_unlinked_session_by_manager(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    session_id: uuid.UUID,
+    shift_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+    actor_email: Optional[str],
+    reason: str,
+    allowed_department_ids: Optional[set[uuid.UUID]] = None,
+) -> AttendanceSession:
+    """Link an unlinked session (shift_id=None) to an assigned same-org shift and recalculate."""
+    cleaned_reason = reason.strip()
+    if not cleaned_reason:
+        raise ValidationError("Review reason is required")
+
+    try:
+        session, employee = _load_and_authorize_manager_session(
+            db,
+            organization_id=organization_id,
+            session_id=session_id,
+            actor_user_id=actor_user_id,
+            allowed_department_ids=allowed_department_ids,
+            lock_row=True,
+        )
+        if session.shift_id is not None:
+            raise ConflictError("Attendance session is already linked to a shift.")
+
+        shift = _ensure_employee_assigned_to_shift(
+            db,
+            organization_id=organization_id,
+            employee=employee,
+            shift_id=shift_id,
+            target_date=session.work_date,
+            for_manager_review=True,
+        )
+
+        original_values = _build_session_snapshot(session)
+        now = datetime.now(timezone.utc)
+        check_in_utc = _as_utc(session.check_in_at)
+        check_out_utc = _as_utc(session.check_out_at) if session.check_out_at is not None else None
+        session.shift_id = shift.id
+        recalculate_attendance_session(
+            db,
+            session=session,
+            check_in_utc=check_in_utc,
+            check_out_utc=check_out_utc,
+        )
+        updated_values = _build_session_snapshot(session)
+        db.add(
+            AttendanceEvent(
+                organization_id=organization_id,
+                session_id=session.id,
+                employee_id=employee.id,
+                location_id=session.location_id,
+                event_type="shift_assigned",
+                event_timestamp=now,
+                source="admin_review",
+                metadata_json={
+                    "actor_user_id": str(actor_user_id),
+                    "actor_email": actor_email,
+                    "shift_id": str(shift.id),
+                    "shift_name": shift.name,
+                    "reason": cleaned_reason,
+                    "original_values": original_values,
+                    "updated_values": updated_values,
+                },
+            )
+        )
+        _upsert_daily_summary(
+            db,
+            organization_id=organization_id,
+            employee_id=employee.id,
+            summary_date=session.work_date,
+        )
+        record_audit_log(
+            db,
+            action="attendance_session.shift_assigned",
+            entity_type="attendance_session",
+            entity_id=str(session.id),
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            reason=cleaned_reason,
+            metadata={
+                "employee_id": str(employee.id),
+                "employee_code": employee.employee_code,
+                "shift_id": str(shift.id),
+                "shift_name": shift.name,
+                "original_values": original_values,
+                "updated_values": updated_values,
+            },
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    db.refresh(session)
+    return session
 
 
 def start_employee_break(

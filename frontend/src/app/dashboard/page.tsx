@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import {
   Bar,
   BarChart,
@@ -30,6 +31,7 @@ interface DashboardMetrics {
   absent_today: number;
   late_today: number;
   currently_working: number;
+  stale_open_sessions: number;
   currently_on_break: number;
   incomplete_attendance: number;
   approved_leave_today: number;
@@ -47,12 +49,15 @@ interface AttendanceSession {
   employee_code: string;
   employee_name: string;
   department_name: string | null;
+  shift_id: string | null;
   shift_name: string | null;
   work_date: string;
   check_in_at: string;
   check_out_at: string | null;
   status: string;
   is_open: boolean;
+  is_unlinked: boolean;
+  is_stale_open: boolean;
   net_minutes: number;
 }
 
@@ -130,6 +135,24 @@ export default function DashboardPage() {
       {error && (
         <div className="mb-4 p-3 rounded bg-red-50 border border-red-200 text-xs text-red-800">
           {error}
+        </div>
+      )}
+
+      {(metrics?.stale_open_sessions ?? 0) > 0 && (
+        <div className="mb-5 p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-medium">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>
+              <strong>{metrics?.stale_open_sessions}</strong> stale open attendance{" "}
+              {metrics?.stale_open_sessions === 1 ? "session" : "sessions"} from previous work dates require manager resolution.
+            </span>
+          </div>
+          <Link
+            href="/attendance"
+            className="text-xs font-semibold px-3 py-1.5 rounded bg-[#0F3D3E] text-white hover:bg-[#165254]"
+          >
+            Review Open Sessions
+          </Link>
         </div>
       )}
 
@@ -245,15 +268,27 @@ export default function DashboardPage() {
                       {s.department_name || "Unassigned"}
                     </td>
                     <td className="px-6 py-3 text-[#546A6B]">
-                      {s.shift_name || "Unassigned"}
+                      {s.shift_name ? (
+                        s.shift_name
+                      ) : (
+                        <span className="inline-flex px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium">
+                          Unassigned
+                        </span>
+                      )}
                     </td>
                     <td className="px-6 py-3">
                       {formatTimeInTimezone(s.check_in_at, user?.organization_timezone)}
                     </td>
                     <td className="px-6 py-3">
-                      {s.check_out_at
-                        ? formatTimeInTimezone(s.check_out_at, user?.organization_timezone)
-                        : "Active"}
+                      {s.check_out_at ? (
+                        formatTimeInTimezone(s.check_out_at, user?.organization_timezone)
+                      ) : s.is_stale_open ? (
+                        <span className="inline-flex px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-xs font-medium">
+                          Stale Open
+                        </span>
+                      ) : (
+                        "Active"
+                      )}
                     </td>
                     <td className="px-6 py-3">
                       <StatusBadge status={s.status} />

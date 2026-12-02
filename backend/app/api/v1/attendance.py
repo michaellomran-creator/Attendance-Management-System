@@ -21,14 +21,18 @@ from app.models.shift import Shift
 from app.schemas.attendance import (
     AttendanceSessionOut,
     DashboardMetricsOut,
+    ManagerAssignShiftRequest,
+    ManagerResolveOpenSessionRequest,
     PortalAttendanceRequest,
     PortalContextOut,
     TerminalPunchResponse,
 )
 from app.services.attendance_service import (
+    assign_shift_to_unlinked_session_by_manager,
     get_portal_context,
     organization_local_today,
     perform_portal_attendance,
+    resolve_open_session_by_manager,
 )
 
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
@@ -40,6 +44,7 @@ def _serialize_session(
     departments: dict[uuid.UUID, str],
     shifts: dict[uuid.UUID, str],
     locations: dict[uuid.UUID, str],
+    org_local_today: date,
 ) -> AttendanceSessionOut:
     emp = employees.get(s.employee_id)
     return AttendanceSessionOut(
@@ -49,6 +54,7 @@ def _serialize_session(
         employee_code=emp.employee_code if emp else "UNKNOWN",
         employee_name=f"{emp.first_name} {emp.last_name}" if emp else "Unknown",
         department_name=departments.get(emp.department_id) if emp and emp.department_id else None,
+        shift_id=s.shift_id,
         shift_name=shifts.get(s.shift_id) if s.shift_id else None,
         location_name=locations.get(s.location_id) if s.location_id else None,
         work_date=s.work_date,
@@ -56,6 +62,8 @@ def _serialize_session(
         check_out_at=s.check_out_at,
         status=s.status,
         is_open=s.is_open,
+        is_unlinked=s.shift_id is None,
+        is_stale_open=bool(s.is_open and s.work_date < org_local_today),
         is_late=s.is_late,
         late_minutes=s.late_minutes,
         is_early_departure=s.is_early_departure,
@@ -66,6 +74,88 @@ def _serialize_session(
         overtime_minutes=s.overtime_minutes,
         overtime_approved=s.overtime_approved,
     )
+
+
+def _serialize_sessions_batch(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    rows: List[AttendanceSession],
+) -> List[AttendanceSessionOut]:
+    if not rows:
+        return []
+    org_local_today, _ = organization_local_today(db, organization_id)
+    emp_ids = {s.employee_id for s in rows}
+    shift_ids = {s.shift_id for s in rows if s.shift_id is not None}
+    loc_ids = {s.location_id for s in rows if s.location_id is not None}
+
+    employees = (
+        {
+            e.id: e
+            for e in db.execute(
+                select(Employee).where(
+                    Employee.organization_id == organization_id,
+                    Employee.id.in_(emp_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if emp_ids
+        else {}
+    )
+    dept_ids = {
+        e.department_id for e in employees.values() if e.department_id is not None
+    }
+    departments = (
+        {
+            d.id: d.name
+            for d in db.execute(
+                select(Department).where(
+                    Department.organization_id == organization_id,
+                    Department.id.in_(dept_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if dept_ids
+        else {}
+    )
+    shifts = (
+        {
+            s.id: s.name
+            for s in db.execute(
+                select(Shift).where(
+                    Shift.organization_id == organization_id,
+                    Shift.id.in_(shift_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if shift_ids
+        else {}
+    )
+    locations = (
+        {
+            l.id: l.name
+            for l in db.execute(
+                select(Location).where(
+                    Location.organization_id == organization_id,
+                    Location.id.in_(loc_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if loc_ids
+        else {}
+    )
+    return [
+        _serialize_session(s, employees, departments, shifts, locations, org_local_today)
+        for s in rows
+    ]
 
 
 @router.get("/dashboard", response_model=DashboardMetricsOut)
@@ -129,6 +219,22 @@ def get_dashboard_metrics(
     incomplete_count = len(
         [s for s in sessions_today if s.status == "incomplete"]
     )
+
+    stale_open_query = select(func.count(AttendanceSession.id)).where(
+        AttendanceSession.organization_id == auth.organization_id,
+        AttendanceSession.is_open.is_(True),
+        AttendanceSession.work_date < today,
+    )
+    if scoped_depts is not None:
+        stale_open_sessions = (
+            db.execute(
+                stale_open_query.where(AttendanceSession.employee_id.in_(emp_ids))
+            ).scalar_one()
+            if emp_ids
+            else 0
+        )
+    else:
+        stale_open_sessions = db.execute(stale_open_query).scalar_one()
 
     open_breaks_query = select(func.count(BreakRecord.id)).where(
         BreakRecord.organization_id == auth.organization_id,
@@ -211,6 +317,7 @@ def get_dashboard_metrics(
         absent_today=absent_today,
         late_today=len(late_emp_ids),
         currently_working=currently_working,
+        stale_open_sessions=stale_open_sessions,
         currently_on_break=open_breaks_count,
         incomplete_attendance=incomplete_count,
         approved_leave_today=len(leave_emp_ids),
@@ -226,6 +333,8 @@ def list_attendance_sessions(
     location_id: Optional[uuid.UUID] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     is_open: Optional[bool] = Query(default=None),
+    stale_only: Optional[bool] = Query(default=None),
+    unlinked_only: Optional[bool] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     auth: AuthContext = Depends(
         require_permissions(
@@ -274,6 +383,14 @@ def list_attendance_sessions(
         query = query.where(AttendanceSession.status == status_filter)
     if is_open is not None:
         query = query.where(AttendanceSession.is_open == is_open)
+    if stale_only:
+        local_today, _ = organization_local_today(db, auth.organization_id)
+        query = query.where(
+            AttendanceSession.is_open.is_(True),
+            AttendanceSession.work_date < local_today,
+        )
+    if unlinked_only:
+        query = query.where(AttendanceSession.shift_id.is_(None))
     if department_id:
         dept_emp_ids = [
             row[0]
@@ -295,79 +412,63 @@ def list_attendance_sessions(
         .scalars()
         .all()
     )
-    if not rows:
-        return []
+    return _serialize_sessions_batch(
+        db, organization_id=auth.organization_id, rows=rows
+    )
 
-    emp_ids = {s.employee_id for s in rows}
-    shift_ids = {s.shift_id for s in rows if s.shift_id is not None}
-    loc_ids = {s.location_id for s in rows if s.location_id is not None}
 
-    employees = (
-        {
-            e.id: e
-            for e in db.execute(
-                select(Employee).where(
-                    Employee.organization_id == auth.organization_id,
-                    Employee.id.in_(emp_ids),
-                )
-            )
-            .scalars()
-            .all()
-        }
-        if emp_ids
-        else {}
+@router.post("/sessions/{session_id}/resolve", response_model=AttendanceSessionOut)
+def resolve_open_attendance_session(
+    session_id: uuid.UUID,
+    payload: ManagerResolveOpenSessionRequest,
+    auth: AuthContext = Depends(require_permissions("attendance:correct_approve")),
+    db: Session = Depends(get_db),
+) -> AttendanceSessionOut:
+    allowed_depts = (
+        None
+        if "attendance:view_all" in auth.permissions
+        else set(auth.assigned_department_ids or [])
     )
-    dept_ids = {
-        e.department_id for e in employees.values() if e.department_id is not None
-    }
-    departments = (
-        {
-            d.id: d.name
-            for d in db.execute(
-                select(Department).where(
-                    Department.organization_id == auth.organization_id,
-                    Department.id.in_(dept_ids),
-                )
-            )
-            .scalars()
-            .all()
-        }
-        if dept_ids
-        else {}
+    resolved = resolve_open_session_by_manager(
+        db,
+        organization_id=auth.organization_id,
+        session_id=session_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        check_out_utc=payload.check_out_at,
+        reason=payload.reason,
+        allowed_department_ids=allowed_depts,
     )
-    shifts = (
-        {
-            s.id: s.name
-            for s in db.execute(
-                select(Shift).where(
-                    Shift.organization_id == auth.organization_id,
-                    Shift.id.in_(shift_ids),
-                )
-            )
-            .scalars()
-            .all()
-        }
-        if shift_ids
-        else {}
+    return _serialize_sessions_batch(
+        db, organization_id=auth.organization_id, rows=[resolved]
+    )[0]
+
+
+@router.post("/sessions/{session_id}/assign-shift", response_model=AttendanceSessionOut)
+def assign_shift_to_attendance_session(
+    session_id: uuid.UUID,
+    payload: ManagerAssignShiftRequest,
+    auth: AuthContext = Depends(require_permissions("attendance:correct_approve")),
+    db: Session = Depends(get_db),
+) -> AttendanceSessionOut:
+    allowed_depts = (
+        None
+        if "attendance:view_all" in auth.permissions
+        else set(auth.assigned_department_ids or [])
     )
-    locations = (
-        {
-            l.id: l.name
-            for l in db.execute(
-                select(Location).where(
-                    Location.organization_id == auth.organization_id,
-                    Location.id.in_(loc_ids),
-                )
-            )
-            .scalars()
-            .all()
-        }
-        if loc_ids
-        else {}
+    updated = assign_shift_to_unlinked_session_by_manager(
+        db,
+        organization_id=auth.organization_id,
+        session_id=session_id,
+        shift_id=payload.shift_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        reason=payload.reason,
+        allowed_department_ids=allowed_depts,
     )
-    return [
-        _serialize_session(s, employees, departments, shifts, locations) for s in rows
-    ]
+    return _serialize_sessions_batch(
+        db, organization_id=auth.organization_id, rows=[updated]
+    )[0]
 
 
 @router.get("/portal/context", response_model=PortalContextOut)

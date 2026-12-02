@@ -1,7 +1,7 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import List, Optional
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class TerminalCreate(BaseModel):
@@ -90,6 +90,7 @@ class AttendanceSessionOut(BaseModel):
     employee_code: str
     employee_name: str
     department_name: Optional[str] = None
+    shift_id: Optional[uuid.UUID] = None
     shift_name: Optional[str] = None
     location_name: Optional[str] = None
     work_date: date
@@ -97,6 +98,8 @@ class AttendanceSessionOut(BaseModel):
     check_out_at: Optional[datetime] = None
     status: str
     is_open: bool
+    is_unlinked: bool = False
+    is_stale_open: bool = False
     is_late: bool
     late_minutes: int
     is_early_departure: bool
@@ -108,12 +111,46 @@ class AttendanceSessionOut(BaseModel):
     overtime_approved: bool
 
 
+class ManagerResolveOpenSessionRequest(BaseModel):
+    check_out_at: datetime
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("check_out_at")
+    @classmethod
+    def require_aware_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("check_out_at must include a timezone offset or 'Z' (UTC)")
+        return value.astimezone(timezone.utc)
+
+    @field_validator("reason")
+    @classmethod
+    def require_non_empty_reason(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Resolution reason is required")
+        return cleaned
+
+
+class ManagerAssignShiftRequest(BaseModel):
+    shift_id: uuid.UUID
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def require_non_empty_reason(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Review reason is required")
+        return cleaned
+
+
 class DashboardMetricsOut(BaseModel):
     total_active_employees: int
     present_today: int
     absent_today: int
     late_today: int
     currently_working: int
+    stale_open_sessions: int = 0
     currently_on_break: int
     incomplete_attendance: int
     approved_leave_today: int

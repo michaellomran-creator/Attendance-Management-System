@@ -634,4 +634,160 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     expect(activeState.access).toBeTruthy();
     expect(activeState.profileRaw).toContain(PLATFORM_EMAIL);
   });
+
+  test("F: Org Admin recovers open PIN session and assigns unlinked session while unauthorized employees see no manager actions", async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // Log in as Horizon Org Admin via API to set up a PIN-only employee + an employee user
+    const adminLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@horizon.example.com", password: "HorizonAdmin!2026" },
+    });
+    expect(adminLogin.ok()).toBeTruthy();
+    const adminToken = (await adminLogin.json()).access_token as string;
+    const adminHeaders = { Authorization: `Bearer ${adminToken}` };
+
+    const pinEmpRes = await request.post(`${API_BASE}/employees`, {
+      headers: adminHeaders,
+      data: {
+        employee_code: "D1-PIN-01",
+        first_name: "Lema",
+        last_name: "Kebede",
+        phone_number: "+251911666777",
+        employment_start_date: "2026-01-01",
+        pin: "2468",
+      },
+    });
+    expect(pinEmpRes.ok()).toBeTruthy();
+    const pinEmpId = (await pinEmpRes.json()).id as string;
+
+    const workerEmpRes = await request.post(`${API_BASE}/employees`, {
+      headers: adminHeaders,
+      data: {
+        employee_code: "D1-EMP-02",
+        first_name: "Rahel",
+        last_name: "Tsegaye",
+        email: "rahel.d1@horizon.example.com",
+        phone_number: "+251911666778",
+        employment_start_date: "2026-01-01",
+        pin: "1357",
+        create_user_account: true,
+        user_password: "WorkerD1!2026",
+      },
+    });
+    expect(workerEmpRes.ok()).toBeTruthy();
+
+    const termRes = await request.post(`${API_BASE}/terminals`, {
+      headers: adminHeaders,
+      data: { name: "D1 Recovery Kiosk", device_identifier: "HRZ-D1-KIOSK" },
+    });
+    expect(termRes.ok()).toBeTruthy();
+    const termToken = (await termRes.json()).terminal_token as string;
+
+    // PIN-only employee punches in via kiosk without any assigned shift -> open & unlinked session
+    const ciRes = await request.post(`${API_BASE}/terminals/kiosk/check-in`, {
+      headers: { "X-Terminal-Token": termToken },
+      data: { employee_code: "D1-PIN-01", pin: "2468" },
+    });
+    expect(ciRes.ok()).toBeTruthy();
+    const openSessionId = (await ciRes.json()).session_id as string;
+
+    // Create Recovery Shift and assign D1-PIN-01 AFTER check-in so the existing session stays unlinked
+    // while Lema Kebede becomes eligible for manager shift linking during review
+    const recShiftRes = await request.post(`${API_BASE}/shifts`, {
+      headers: adminHeaders,
+      data: {
+        name: "Recovery Shift",
+        shift_type: "morning",
+        start_time: "08:00:00",
+        end_time: "17:00:00",
+        grace_period_minutes: 10,
+        expected_work_minutes: 540,
+        break_duration_minutes: 60,
+      },
+    });
+    expect(recShiftRes.ok()).toBeTruthy();
+    const recShiftId = (await recShiftRes.json()).id as string;
+
+    const assignEmpShiftRes = await request.post(`${API_BASE}/shifts/assignments`, {
+      headers: adminHeaders,
+      data: {
+        shift_id: recShiftId,
+        employee_id: pinEmpId,
+        effective_from: "2026-01-01",
+      },
+    });
+    expect(assignEmpShiftRes.ok()).toBeTruthy();
+
+    // Ordinary employee cannot call manager resolution API
+    const workerLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "rahel.d1@horizon.example.com", password: "WorkerD1!2026" },
+    });
+    expect(workerLogin.ok()).toBeTruthy();
+    const workerToken = (await workerLogin.json()).access_token as string;
+    const unauthResolve = await request.post(
+      `${API_BASE}/attendance/sessions/${openSessionId}/resolve`,
+      {
+        headers: { Authorization: `Bearer ${workerToken}` },
+        data: { check_out_at: new Date().toISOString(), reason: "Forbidden" },
+      }
+    );
+    expect(unauthResolve.status()).toBe(403);
+
+    // Ordinary employee UI on /attendance shows no manager Resolve / Assign Shift buttons
+    await page.goto("/");
+    await page.getByLabel("Email address").fill("rahel.d1@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("WorkerD1!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+    await page.goto("/attendance");
+    await expect(page.getByRole("heading", { name: "Attendance Records" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Resolve" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Assign Shift" })).toHaveCount(0);
+
+    // Sign out employee and sign in as Org Admin
+    await page.getByRole("button", { name: "Sign Out" }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    await page.goto("/attendance");
+    const row = page.locator("tr", { hasText: "Lema Kebede" });
+    await expect(row).toBeVisible();
+    await expect(row.locator("span", { hasText: "Unassigned" })).toBeVisible();
+
+    // Open Assign Shift modal and link the unlinked session to Recovery Shift
+    await row.getByRole("button", { name: "Assign Shift" }).click();
+    await expect(page.getByRole("heading", { name: "Review Unassigned Session" })).toBeVisible();
+    await page.locator("#assign-shift-select").selectOption(recShiftId);
+    await page.locator("#assign-reason").fill("Supervisor linked unlinked kiosk punch to Recovery Shift");
+    await page.getByRole("button", { name: "Assign & Recalculate" }).click();
+
+    await expect(
+      page.getByText(/Assigned shift and recalculated attendance for Lema Kebede/i)
+    ).toBeVisible();
+    await expect(row.getByText("Recovery Shift")).toBeVisible();
+    await expect(row.getByRole("button", { name: "Assign Shift" })).toHaveCount(0);
+
+    // Open Resolve modal and resolve the open PIN-only session
+    await row.getByRole("button", { name: "Resolve" }).click();
+    await expect(page.getByRole("heading", { name: "Resolve Open Session" })).toBeVisible();
+    await page.locator("#resolve-checkout-time").fill("23:59");
+    await page.locator("#resolve-reason").fill("Gate supervisor verified end of shift");
+    await page.getByRole("button", { name: "Confirm Resolution" }).click();
+
+    await expect(page.getByText(/Resolved open session for Lema Kebede/i)).toBeVisible();
+    await expect(row.getByRole("button", { name: "Resolve" })).toHaveCount(0);
+
+    // PIN-only employee can check in again after resolution!
+    const nextCi = await request.post(`${API_BASE}/terminals/kiosk/check-in`, {
+      headers: { "X-Terminal-Token": termToken },
+      data: { employee_code: "D1-PIN-01", pin: "2468" },
+    });
+    expect(nextCi.ok()).toBeTruthy();
+  });
 });
