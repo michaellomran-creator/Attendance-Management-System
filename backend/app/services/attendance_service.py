@@ -47,6 +47,29 @@ def _org_zone(tz_name: str) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
+def resolve_organization_timezone(
+    db: Session, organization_id: uuid.UUID
+) -> ZoneInfo:
+    """Resolve the authoritative IANA timezone for an organization."""
+    org = db.get(Organization, organization_id)
+    tz_name = org.timezone if org and org.timezone else "Africa/Addis_Ababa"
+    return _org_zone(tz_name)
+
+
+def organization_local_today(
+    db: Session,
+    organization_id: uuid.UUID,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> tuple[date, ZoneInfo]:
+    """Return (local_today, tz) for an organization based on now_utc."""
+    tz = resolve_organization_timezone(db, organization_id)
+    current = now_utc or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(tz).date(), tz
+
+
 def _as_utc(dt: datetime) -> datetime:
     """Normalize a naive (SQLite-read) or aware datetime to UTC."""
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
@@ -260,15 +283,18 @@ def recalculate_attendance_session(
     )
 
 
-def resolve_employee_shift(
+def _list_active_shifts_for_date(
     db: Session,
     *,
     organization_id: uuid.UUID,
     employee: Employee,
     target_date: date,
-) -> Optional[Shift]:
-    """Resolve active shift: individual assignment > department assignment."""
-    emp_assignment = (
+) -> list[Shift]:
+    """Return active assigned shifts for an employee on target_date in precedence order."""
+    shifts: list[Shift] = []
+    seen_ids: set[uuid.UUID] = set()
+
+    emp_assignments = (
         db.execute(
             select(ShiftAssignment)
             .where(
@@ -283,20 +309,22 @@ def resolve_employee_shift(
             .order_by(ShiftAssignment.is_temporary.desc(), ShiftAssignment.effective_from.desc())
         )
         .scalars()
-        .first()
+        .all()
     )
-    if emp_assignment:
-        shift = db.get(Shift, emp_assignment.shift_id)
-        if shift and shift.is_active:
-            return shift
+    for assignment in emp_assignments:
+        shift = db.get(Shift, assignment.shift_id)
+        if shift and shift.is_active and shift.id not in seen_ids:
+            seen_ids.add(shift.id)
+            shifts.append(shift)
 
     if employee.department_id:
-        dept_assignment = (
+        dept_assignments = (
             db.execute(
                 select(ShiftAssignment)
                 .where(
                     ShiftAssignment.organization_id == organization_id,
                     ShiftAssignment.department_id == employee.department_id,
+                    ShiftAssignment.employee_id.is_(None),
                     ShiftAssignment.effective_from <= target_date,
                     or_(
                         ShiftAssignment.effective_to.is_(None),
@@ -306,14 +334,62 @@ def resolve_employee_shift(
                 .order_by(ShiftAssignment.effective_from.desc())
             )
             .scalars()
-            .first()
+            .all()
         )
-        if dept_assignment:
-            shift = db.get(Shift, dept_assignment.shift_id)
-            if shift and shift.is_active:
-                return shift
+        for assignment in dept_assignments:
+            shift = db.get(Shift, assignment.shift_id)
+            if shift and shift.is_active and shift.id not in seen_ids:
+                seen_ids.add(shift.id)
+                shifts.append(shift)
 
-    return None
+    return shifts
+
+
+def resolve_employee_shift(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    employee: Employee,
+    target_date: date,
+) -> Optional[Shift]:
+    """Resolve primary active shift: individual assignment > department assignment."""
+    shifts = _list_active_shifts_for_date(
+        db,
+        organization_id=organization_id,
+        employee=employee,
+        target_date=target_date,
+    )
+    return shifts[0] if shifts else None
+
+
+def resolve_employee_shift_for_punch(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    employee: Employee,
+    now_utc: datetime,
+    tz: ZoneInfo,
+) -> tuple[Optional[Shift], date]:
+    """Resolve the active shift whose permitted window contains now_utc."""
+    curr_date = now_utc.astimezone(tz).date()
+    prev_date = curr_date - timedelta(days=1)
+
+    for shift in _list_active_shifts_for_date(
+        db, organization_id=organization_id, employee=employee, target_date=prev_date
+    ):
+        if shift.crosses_midnight:
+            prev_start_utc, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
+            if prev_start_utc <= now_utc < prev_end_utc:
+                return shift, prev_date
+
+    for shift in _list_active_shifts_for_date(
+        db, organization_id=organization_id, employee=employee, target_date=curr_date
+    ):
+        curr_start_utc, curr_end_utc = _shift_window_utc(shift, curr_date, tz)
+        if curr_start_utc <= now_utc < curr_end_utc:
+            return shift, curr_date
+
+    return None, curr_date
 
 
 def _shift_window_utc(
@@ -436,12 +512,12 @@ def _resolve_terminal_organization(
 def _effective_shift_work_date(
     shift: Shift, tz: ZoneInfo, now: datetime
 ) -> date:
-    local_now = now.astimezone(tz)
-    work_date = local_now.date()
-    if shift.crosses_midnight and local_now.time() < shift.end_time:
+    """Resolve local work_date for a shift, mapping post-midnight punches inside [prev_start, prev_end) to prev_date."""
+    work_date = now.astimezone(tz).date()
+    if shift.crosses_midnight:
         prev_date = work_date - timedelta(days=1)
-        _, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
-        if now <= prev_end_utc:
+        prev_start_utc, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
+        if prev_start_utc <= now < prev_end_utc:
             return prev_date
     return work_date
 
@@ -666,25 +742,18 @@ def perform_check_in(
         .scalars()
         .first()
     )
-    tz = _org_zone(org.timezone if org else "Africa/Addis_Ababa")
-    local_now = now.astimezone(tz)
-    work_date = local_now.date()
-
-    shift = (
-        selected_shift
-        if selected_shift is not None
-        else resolve_employee_shift(
-            db, organization_id=organization_id, employee=employee, target_date=work_date
+    tz = _org_zone(org.timezone if org and org.timezone else "Africa/Addis_Ababa")
+    if selected_shift is not None:
+        shift = selected_shift
+        work_date = _effective_shift_work_date(shift, tz, now)
+    else:
+        shift, work_date = resolve_employee_shift_for_punch(
+            db,
+            organization_id=organization_id,
+            employee=employee,
+            now_utc=now,
+            tz=tz,
         )
-    )
-
-    if shift and shift.crosses_midnight and local_now.time() < shift.end_time:
-        # Handle overnight shift: if employee checks in early morning (e.g., 01:00) for a 22:00 shift,
-        # check if previous day's shift window is still active.
-        prev_date = work_date - timedelta(days=1)
-        _, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
-        if now <= prev_end_utc:
-            work_date = prev_date
 
     is_late, late_minutes, status_label = evaluate_check_in_lateness(
         shift, work_date, now, tz

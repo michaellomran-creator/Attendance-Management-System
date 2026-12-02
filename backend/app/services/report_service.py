@@ -1,8 +1,9 @@
 import csv
-from datetime import date
+from datetime import date, timedelta
 import io
 from typing import Any, Dict, List, Optional
 import uuid
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
 from sqlalchemy import func, select
@@ -13,6 +14,7 @@ from app.models.employee import Employee
 from app.models.organization import Department, Location
 from app.models.requests import LeaveRequest
 from app.models.shift import Shift
+from app.services.attendance_service import _as_utc, resolve_organization_timezone
 
 
 def generate_daily_report(
@@ -23,7 +25,9 @@ def generate_daily_report(
     department_id: Optional[uuid.UUID] = None,
     location_id: Optional[uuid.UUID] = None,
     allowed_department_ids: Optional[set[uuid.UUID]] = None,
+    org_tz: Optional[ZoneInfo] = None,
 ) -> List[Dict[str, Any]]:
+    tz = org_tz or resolve_organization_timezone(db, organization_id)
     query = select(AttendanceSession).where(
         AttendanceSession.organization_id == organization_id,
         AttendanceSession.work_date == report_date,
@@ -85,8 +89,12 @@ def generate_daily_report(
                 "location": locations.get(s.location_id, "Default"),
                 "shift": shifts.get(s.shift_id, "Unassigned"),
                 "work_date": s.work_date.isoformat(),
-                "check_in_at": s.check_in_at.isoformat(),
-                "check_out_at": s.check_out_at.isoformat() if s.check_out_at else None,
+                "check_in_at": _as_utc(s.check_in_at).astimezone(tz).isoformat(),
+                "check_out_at": (
+                    _as_utc(s.check_out_at).astimezone(tz).isoformat()
+                    if s.check_out_at
+                    else None
+                ),
                 "gross_minutes": s.gross_minutes,
                 "break_minutes": s.break_minutes,
                 "net_minutes": s.net_minutes,
@@ -158,10 +166,11 @@ def generate_monthly_report(
     for s in sessions:
         sessions_by_emp.setdefault(s.employee_id, []).append(s)
 
+    month_end_inclusive = end_date - timedelta(days=1)
     leave_days_by_emp: Dict[uuid.UUID, int] = {}
     for lv in approved_leaves:
         overlap_start = max(lv.start_date, start_date)
-        overlap_end = min(lv.end_date, end_date)
+        overlap_end = min(lv.end_date, month_end_inclusive)
         days = max(0, (overlap_end - overlap_start).days + 1)
         leave_days_by_emp[lv.employee_id] = leave_days_by_emp.get(lv.employee_id, 0) + days
 

@@ -5,28 +5,44 @@ import { Download } from "lucide-react";
 import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiDownload, apiFetch } from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
+import {
+  formatTimeInTimezone,
+  getCalendarPartsInTimezone,
+} from "@/lib/timezone";
 
 export default function ReportsPage() {
+  const { user } = useAuth();
+  const orgTimezone = user?.organization_timezone;
+
   const [tab, setTab] = useState<"daily" | "monthly">("daily");
-  const [reportDate, setReportDate] = useState("2026-01-01");
-  const [year, setYear] = useState(2026);
-  const [month, setMonth] = useState(1);
+  const [reportDate, setReportDate] = useState("");
+  const [year, setYear] = useState(0);
+  const [month, setMonth] = useState(0);
   const [rows, setRows] = useState<Record<string, unknown>[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!user) return;
     let cancelled = false;
     (async () => {
       try {
+        const defaults = getCalendarPartsInTimezone(orgTimezone);
+        const targetDate = reportDate || defaults.date;
+        const targetYear = year || defaults.year;
+        const targetMonth = month || defaults.month;
         const data =
           tab === "daily"
             ? await apiFetch<Record<string, unknown>[]>(
-                `/reports/daily?report_date=${reportDate}`
+                `/reports/daily?report_date=${targetDate}`
               )
             : await apiFetch<Record<string, unknown>[]>(
-                `/reports/monthly?year=${year}&month=${month}`
+                `/reports/monthly?year=${targetYear}&month=${targetMonth}`
               );
         if (!cancelled) {
+          if (!reportDate) setReportDate(targetDate);
+          if (!year) setYear(targetYear);
+          if (!month) setMonth(targetMonth);
           setRows(data);
           setError(null);
         }
@@ -39,19 +55,23 @@ export default function ReportsPage() {
     return () => {
       cancelled = true;
     };
-  }, [tab, reportDate, year, month]);
+  }, [user, orgTimezone, tab, reportDate, year, month]);
 
   const handleExport = async (format: "csv" | "xlsx") => {
     try {
+      const defaults = getCalendarPartsInTimezone(orgTimezone);
+      const targetDate = reportDate || defaults.date;
+      const targetYear = year || defaults.year;
+      const targetMonth = month || defaults.month;
       if (tab === "daily") {
         await apiDownload(
-          `/reports/daily/export?report_date=${reportDate}&format=${format}`,
-          `daily_attendance_${reportDate}.${format}`
+          `/reports/daily/export?report_date=${targetDate}&format=${format}`,
+          `daily_attendance_${targetDate}.${format}`
         );
       } else {
         await apiDownload(
-          `/reports/monthly/export?year=${year}&month=${month}&format=${format}`,
-          `monthly_attendance_${year}_${month}.${format}`
+          `/reports/monthly/export?year=${targetYear}&month=${targetMonth}&format=${format}`,
+          `monthly_attendance_${targetYear}_${targetMonth}.${format}`
         );
       }
     } catch (err) {
@@ -106,12 +126,12 @@ export default function ReportsPage() {
             <div className="flex gap-2">
               <input
                 type="number"
-                value={year}
+                value={year || ""}
                 onChange={(e) => setYear(Number(e.target.value))}
                 className="w-24 px-3 py-2 text-sm rounded border border-[#D5CDBD]"
               />
               <select
-                value={month}
+                value={month || 1}
                 onChange={(e) => setMonth(Number(e.target.value))}
                 className="px-3 py-2 text-sm rounded border border-[#D5CDBD]"
               >
@@ -163,6 +183,12 @@ export default function ReportsPage() {
                       <td key={key} className="px-4 py-3">
                         {key === "status" ? (
                           <StatusBadge status={String(val)} />
+                        ) : key === "check_in_at" || key === "check_out_at" ? (
+                          val ? (
+                            formatTimeInTimezone(String(val), orgTimezone)
+                          ) : (
+                            "—"
+                          )
                         ) : (
                           String(val ?? "—")
                         )}

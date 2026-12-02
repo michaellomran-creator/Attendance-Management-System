@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
+import { formatDateTimeInTimezone } from "@/lib/timezone";
 
 export interface PlatformOrgItem {
   id: string;
@@ -52,6 +53,7 @@ export interface PlatformSettingsData {
 export interface PlatformAuditLogItem {
   id: string;
   organization_id: string | null;
+  organization_timezone?: string | null;
   actor_email: string | null;
   action: string;
   entity_type: string;
@@ -511,10 +513,14 @@ export function PlatformAuditLogsPanel({
   logs,
   actionFilter,
   onActionFilterChange,
+  orgTimezonesById = {},
+  defaultTimezone,
 }: {
   logs: PlatformAuditLogItem[];
   actionFilter: string;
   onActionFilterChange: (value: string) => void;
+  orgTimezonesById?: Record<string, string>;
+  defaultTimezone?: string | null;
 }) {
   return (
     <div className="bg-white rounded-lg border border-[#D5CDBD] overflow-hidden">
@@ -549,10 +555,17 @@ export function PlatformAuditLogsPanel({
                 </td>
               </tr>
             ) : (
-              logs.map((log) => (
+              logs.map((log) => {
+                const rowTz =
+                  log.organization_timezone ??
+                  (log.organization_id
+                    ? orgTimezonesById[log.organization_id]
+                    : undefined) ??
+                  defaultTimezone;
+                return (
                 <tr key={log.id}>
                   <td className="px-4 py-2.5 text-xs text-[#546A6B] whitespace-nowrap">
-                    {new Date(log.created_at).toLocaleString()}
+                    {formatDateTimeInTimezone(log.created_at, rowTz)}
                   </td>
                   <td className="px-4 py-2.5 text-xs font-medium text-[#0F3D3E]">
                     {log.actor_email || "System"}
@@ -563,7 +576,8 @@ export function PlatformAuditLogsPanel({
                     {log.ip_address || "—"}
                   </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>

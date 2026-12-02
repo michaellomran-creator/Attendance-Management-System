@@ -564,6 +564,8 @@ export default function PlatformAdminPage() {
           logs={auditLogs}
           actionFilter={auditActionFilter}
           onActionFilterChange={setAuditActionFilter}
+          orgTimezonesById={Object.fromEntries(orgs.map((o) => [o.id, o.timezone]))}
+          defaultTimezone={platformSettings?.default_timezone}
         />
       )}
 

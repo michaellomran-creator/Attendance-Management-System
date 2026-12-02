@@ -4,6 +4,8 @@ import React, { useEffect, useState } from "react";
 import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
+import { formatTimeInTimezone } from "@/lib/timezone";
 
 interface AttendanceSession {
   id: string;
@@ -23,6 +25,8 @@ interface AttendanceSession {
 }
 
 export default function AttendanceRecordsPage() {
+  const { user } = useAuth();
+  const orgTimezone = user?.organization_timezone;
   const [sessions, setSessions] = useState<AttendanceSession[]>([]);
   const [workDate, setWorkDate] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -121,9 +125,13 @@ export default function AttendanceRecordsPage() {
                     <td className="px-4 py-3 text-[#546A6B]">
                       {s.department_name || "Unassigned"}
                     </td>
-                    <td className="px-4 py-3">{new Date(s.check_in_at).toLocaleTimeString()}</td>
                     <td className="px-4 py-3">
-                      {s.check_out_at ? new Date(s.check_out_at).toLocaleTimeString() : "Active"}
+                      {formatTimeInTimezone(s.check_in_at, orgTimezone)}
+                    </td>
+                    <td className="px-4 py-3">
+                      {s.check_out_at
+                        ? formatTimeInTimezone(s.check_out_at, orgTimezone)
+                        : "Active"}
                     </td>
                     <td className="px-4 py-3 text-xs">
                       {(s.net_minutes / 60).toFixed(2)}h net ({s.break_minutes}m break)

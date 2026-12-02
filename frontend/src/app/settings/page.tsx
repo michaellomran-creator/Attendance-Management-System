@@ -545,7 +545,12 @@ export default function OrganizationSettingsPage() {
         />
       )}
 
-      {tab === "audit" && canViewAudit && <OrgAuditLogsPanel logs={auditLogs} />}
+      {tab === "audit" && canViewAudit && (
+        <OrgAuditLogsPanel
+          logs={auditLogs}
+          organizationTimezone={profile?.timezone || user?.organization_timezone}
+        />
+      )}
     </AppShell>
   );
 }

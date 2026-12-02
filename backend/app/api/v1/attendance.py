@@ -26,8 +26,8 @@ from app.schemas.attendance import (
     TerminalPunchResponse,
 )
 from app.services.attendance_service import (
-    _org_zone,
     get_portal_context,
+    organization_local_today,
     perform_portal_attendance,
 )
 
@@ -75,10 +75,7 @@ def get_dashboard_metrics(
     ),
     db: Session = Depends(get_db),
 ) -> DashboardMetricsOut:
-    org = db.get(Organization, auth.organization_id)
-    tz_name = org.timezone if org and org.timezone else "Africa/Addis_Ababa"
-    tz = _org_zone(tz_name)
-    today = datetime.now(timezone.utc).astimezone(tz).date()
+    today, _ = organization_local_today(db, auth.organization_id)
 
     emp_query = select(Employee).where(
         Employee.organization_id == auth.organization_id,

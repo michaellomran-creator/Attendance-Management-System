@@ -261,7 +261,35 @@ def list_platform_audit_logs(
         .scalars()
         .all()
     )
-    return [AuditLogOut.model_validate(item) for item in logs]
+    if not logs:
+        return []
+    org_ids = {item.organization_id for item in logs if item.organization_id is not None}
+    org_tz_map = (
+        {
+            oid: otz
+            for oid, otz in db.execute(
+                select(Organization.id, Organization.timezone).where(
+                    Organization.id.in_(org_ids)
+                )
+            ).all()
+        }
+        if org_ids
+        else {}
+    )
+    default_tz: Optional[str] = None
+    if any(item.organization_id is None for item in logs):
+        default_tz = get_or_create_platform_settings(db).default_timezone
+
+    results: List[AuditLogOut] = []
+    for item in logs:
+        out = AuditLogOut.model_validate(item)
+        out.organization_timezone = (
+            org_tz_map.get(item.organization_id)
+            if item.organization_id is not None
+            else default_tz
+        )
+        results.append(out)
+    return results
 
 
 @router.get("/users", response_model=List[PlatformUserOut])

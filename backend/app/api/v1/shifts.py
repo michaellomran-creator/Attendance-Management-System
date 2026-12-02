@@ -46,13 +46,24 @@ def list_shifts(
     return [ShiftOut.model_validate(s) for s in rows]
 
 
+def _derive_crosses_midnight(
+    start_time,
+    end_time,
+    explicit_flag: bool | None = None,
+) -> bool:
+    """Derive crosses_midnight consistently: end <= start always crosses midnight."""
+    return bool(explicit_flag) or (end_time <= start_time)
+
+
 @router.post("", response_model=ShiftOut, status_code=status.HTTP_201_CREATED)
 def create_shift(
     payload: ShiftCreate,
     auth: AuthContext = Depends(require_permissions("shift:manage")),
     db: Session = Depends(get_db),
 ) -> ShiftOut:
-    crosses = payload.crosses_midnight or (payload.end_time <= payload.start_time)
+    crosses = _derive_crosses_midnight(
+        payload.start_time, payload.end_time, payload.crosses_midnight
+    )
     shift = Shift(
         organization_id=auth.organization_id,
         name=payload.name.strip(),
@@ -110,8 +121,20 @@ def update_shift(
 
     data = payload.model_dump(exclude_unset=True)
     pol_data = data.pop("policy", None)
+    has_explicit_crosses = "crosses_midnight" in data
+    explicit_crosses = data.pop("crosses_midnight", None)
+    times_updated = "start_time" in data or "end_time" in data
     for field, val in data.items():
         setattr(shift, field, val)
+
+    if has_explicit_crosses:
+        shift.crosses_midnight = _derive_crosses_midnight(
+            shift.start_time, shift.end_time, explicit_crosses
+        )
+    elif times_updated:
+        shift.crosses_midnight = _derive_crosses_midnight(
+            shift.start_time, shift.end_time
+        )
 
     if pol_data is not None:
         pol = (
@@ -131,6 +154,7 @@ def update_shift(
         organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_email=auth.user.email,
+        metadata={"name": shift.name, "crosses_midnight": shift.crosses_midnight},
     )
     db.commit()
     db.refresh(shift)

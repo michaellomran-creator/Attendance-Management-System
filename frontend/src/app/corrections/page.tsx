@@ -6,6 +6,7 @@ import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { getCalendarPartsInTimezone } from "@/lib/timezone";
 
 interface CorrectionRequest {
   id: string;
@@ -21,7 +22,8 @@ interface CorrectionRequest {
 }
 
 export default function CorrectionsPage() {
-  const { hasPermission } = useAuth();
+  const { user, hasPermission } = useAuth();
+  const orgTimezone = user?.organization_timezone;
   const canRequest = hasPermission("attendance:correct_request");
   const canApprove = hasPermission("attendance:correct_approve");
 
@@ -53,7 +55,8 @@ export default function CorrectionsPage() {
           setRequests(data);
           setForm((prev) => ({
             ...prev,
-            target_date: prev.target_date || new Date().toISOString().slice(0, 10),
+            target_date:
+              prev.target_date || getCalendarPartsInTimezone(orgTimezone).date,
           }));
         }
       } catch (err) {
@@ -65,7 +68,7 @@ export default function CorrectionsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [orgTimezone]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

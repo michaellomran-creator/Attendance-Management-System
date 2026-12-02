@@ -128,6 +128,7 @@ class PlatformAnalyticsOut(BaseModel):
 class AuditLogOut(BaseModel):
     id: uuid.UUID
     organization_id: Optional[uuid.UUID] = None
+    organization_timezone: Optional[str] = None
     actor_user_id: Optional[uuid.UUID] = None
     actor_email: Optional[str] = None
     action: str

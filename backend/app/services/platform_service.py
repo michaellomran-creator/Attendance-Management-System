@@ -1,9 +1,9 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import re
 from typing import Optional
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError
@@ -19,6 +19,7 @@ from app.schemas.platform import (
     OrganizationOut,
     PlatformAnalyticsOut,
 )
+from app.services.attendance_service import _org_zone
 from app.services.audit_service import record_audit_log
 from app.services.rbac_service import initialize_organization_roles
 
@@ -144,37 +145,57 @@ def onboard_organization(
     )
 
 
-def get_platform_analytics(db: Session) -> PlatformAnalyticsOut:
-    org_rows = db.execute(
+def get_platform_analytics(
+    db: Session, *, now_utc: Optional[datetime] = None
+) -> PlatformAnalyticsOut:
+    """Aggregate platform counts and per-organization local daily attendance."""
+    current_utc = now_utc or datetime.now(timezone.utc)
+    if current_utc.tzinfo is None:
+        current_utc = current_utc.replace(tzinfo=timezone.utc)
+
+    orgs = db.execute(
         select(
+            Organization.id,
             Organization.organization_type,
             Organization.status,
-            func.count(Organization.id),
-        ).group_by(Organization.organization_type, Organization.status)
+            Organization.timezone,
+        )
     ).all()
 
-    total_orgs = 0
+    total_orgs = len(orgs)
     active_orgs = 0
     suspended_orgs = 0
     organizations_by_type: dict[str, int] = {}
-    for org_type, org_status, count in org_rows:
-        total_orgs += count
+    org_ids_by_local_date: dict[date, list[uuid.UUID]] = {}
+
+    for org_id, org_type, org_status, org_tz in orgs:
         if org_status == "active":
-            active_orgs += count
+            active_orgs += 1
         elif org_status == "suspended":
-            suspended_orgs += count
-        organizations_by_type[org_type] = organizations_by_type.get(org_type, 0) + count
+            suspended_orgs += 1
+        organizations_by_type[org_type] = organizations_by_type.get(org_type, 0) + 1
+
+        tz = _org_zone(org_tz or "Africa/Addis_Ababa")
+        local_today = current_utc.astimezone(tz).date()
+        org_ids_by_local_date.setdefault(local_today, []).append(org_id)
 
     total_active_employees = db.execute(
         select(func.count(Employee.id)).where(Employee.employment_status == "active")
     ).scalar_one()
 
-    today_utc = datetime.now(timezone.utc).date()
-    sessions_today = db.execute(
-        select(func.count(AttendanceSession.id)).where(
-            AttendanceSession.work_date == today_utc
-        )
-    ).scalar_one()
+    if org_ids_by_local_date:
+        date_filters = [
+            and_(
+                AttendanceSession.organization_id.in_(org_ids),
+                AttendanceSession.work_date == local_date,
+            )
+            for local_date, org_ids in org_ids_by_local_date.items()
+        ]
+        sessions_today = db.execute(
+            select(func.count(AttendanceSession.id)).where(or_(*date_filters))
+        ).scalar_one()
+    else:
+        sessions_today = 0
 
     return PlatformAnalyticsOut(
         total_organizations=total_orgs,

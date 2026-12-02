@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import { History, Plus, Shield, UserCheck, UserX } from "lucide-react";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
+import { formatDateTimeInTimezone } from "@/lib/timezone";
 import type { DepartmentItem } from "@/components/settings/OrgStructurePanels";
 
 export interface OrgUserItem {
@@ -259,7 +260,13 @@ export function OrgUsersPanel({
   );
 }
 
-export function OrgAuditLogsPanel({ logs }: { logs: AuditLogItem[] }) {
+export function OrgAuditLogsPanel({
+  logs,
+  organizationTimezone,
+}: {
+  logs: AuditLogItem[];
+  organizationTimezone?: string | null;
+}) {
   return (
     <div className="bg-white rounded-lg border border-[#D5CDBD] overflow-hidden">
       <div className="px-5 py-3 border-b border-[#D5CDBD] font-semibold text-sm text-[#0F3D3E] flex items-center gap-2">
@@ -287,7 +294,7 @@ export function OrgAuditLogsPanel({ logs }: { logs: AuditLogItem[] }) {
               logs.map((log) => (
                 <tr key={log.id}>
                   <td className="px-4 py-2.5 text-xs text-[#546A6B] whitespace-nowrap">
-                    {new Date(log.created_at).toLocaleString()}
+                    {formatDateTimeInTimezone(log.created_at, organizationTimezone)}
                   </td>
                   <td className="px-4 py-2.5 text-xs font-medium text-[#0F3D3E]">
                     {log.actor_email || "System"}

@@ -22,6 +22,7 @@ import { AppShell } from "@/components/ui/AppShell";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { formatTimeInTimezone } from "@/lib/timezone";
 
 interface DashboardMetrics {
   total_active_employees: number;
@@ -247,11 +248,11 @@ export default function DashboardPage() {
                       {s.shift_name || "Unassigned"}
                     </td>
                     <td className="px-6 py-3">
-                      {new Date(s.check_in_at).toLocaleTimeString()}
+                      {formatTimeInTimezone(s.check_in_at, user?.organization_timezone)}
                     </td>
                     <td className="px-6 py-3">
                       {s.check_out_at
-                        ? new Date(s.check_out_at).toLocaleTimeString()
+                        ? formatTimeInTimezone(s.check_out_at, user?.organization_timezone)
                         : "Active"}
                     </td>
                     <td className="px-6 py-3">
