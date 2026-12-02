@@ -1,8 +1,10 @@
+from contextlib import contextmanager
 from typing import List
 import uuid
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -11,7 +13,7 @@ from app.core.dependencies import (
     require_org_member,
     require_permissions,
 )
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.models.employee import Employee
 from app.models.organization import Department
 from app.models.shift import Holiday, Shift, ShiftAssignment, ShiftPolicy
@@ -55,18 +57,64 @@ def _derive_crosses_midnight(
     return bool(explicit_flag) or (end_time <= start_time)
 
 
+def _is_duplicate_shift_name_error(exc: IntegrityError) -> bool:
+    """Return True only when IntegrityError originates from uq_shift_org_name."""
+    orig = getattr(exc, "orig", exc)
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    if constraint_name:
+        return constraint_name == "uq_shift_org_name"
+
+    msg = " ".join(str(part) for part in (exc, orig) if part).lower()
+    if "uq_shift_org_name" in msg:
+        return True
+    return (
+        "unique constraint failed" in msg
+        and "shifts.organization_id" in msg
+        and "shifts.name" in msg
+    )
+
+
+@contextmanager
+def _handle_shift_name_conflict(db: Session):
+    """Commit shift changes atomically, converting uq_shift_org_name collisions to 409 Conflict."""
+    try:
+        yield
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_duplicate_shift_name_error(exc):
+            raise ConflictError(
+                "A shift with this name already exists in your organization."
+            ) from None
+        raise
+
+
 @router.post("", response_model=ShiftOut, status_code=status.HTTP_201_CREATED)
 def create_shift(
     payload: ShiftCreate,
     auth: AuthContext = Depends(require_permissions("shift:manage")),
     db: Session = Depends(get_db),
 ) -> ShiftOut:
+    existing = (
+        db.execute(
+            select(Shift).where(
+                Shift.organization_id == auth.organization_id,
+                Shift.name == payload.name,
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if existing:
+        raise ConflictError("A shift with this name already exists in your organization.")
+
     crosses = _derive_crosses_midnight(
         payload.start_time, payload.end_time, payload.crosses_midnight
     )
     shift = Shift(
         organization_id=auth.organization_id,
-        name=payload.name.strip(),
+        name=payload.name,
         shift_type=payload.shift_type,
         start_time=payload.start_time,
         end_time=payload.end_time,
@@ -79,31 +127,36 @@ def create_shift(
         early_departure_threshold_minutes=payload.early_departure_threshold_minutes,
         overtime_threshold_minutes=payload.overtime_threshold_minutes,
     )
-    db.add(shift)
-    db.flush()
+    with _handle_shift_name_conflict(db):
+        db.add(shift)
+        db.flush()
 
-    pol = payload.policy
-    db.add(
-        ShiftPolicy(
-            organization_id=auth.organization_id,
-            shift_id=shift.id,
-            overtime_eligible=pol.overtime_eligible if pol else True,
-            overtime_requires_approval=pol.overtime_requires_approval if pol else True,
-            auto_deduct_break=pol.auto_deduct_break if pol else False,
-            mark_absent_after_minutes=pol.mark_absent_after_minutes if pol else 120,
+        pol = payload.policy
+        db.add(
+            ShiftPolicy(
+                organization_id=auth.organization_id,
+                shift_id=shift.id,
+                overtime_eligible=pol.overtime_eligible if pol else True,
+                overtime_requires_approval=pol.overtime_requires_approval if pol else True,
+                auto_deduct_break=pol.auto_deduct_break if pol else False,
+                mark_absent_after_minutes=pol.mark_absent_after_minutes if pol else 120,
+            )
         )
-    )
-    record_audit_log(
-        db,
-        action="shift.created",
-        entity_type="shift",
-        entity_id=str(shift.id),
-        organization_id=auth.organization_id,
-        actor_user_id=auth.user.id,
-        actor_email=auth.user.email,
-        metadata={"name": shift.name, "crosses_midnight": crosses},
-    )
-    db.commit()
+        record_audit_log(
+            db,
+            action="shift.created",
+            entity_type="shift",
+            entity_id=str(shift.id),
+            organization_id=auth.organization_id,
+            actor_user_id=auth.user.id,
+            actor_email=auth.user.email,
+            metadata={
+                "name": shift.name,
+                "start_time": shift.start_time.strftime("%H:%M"),
+                "end_time": shift.end_time.strftime("%H:%M"),
+                "crosses_midnight": crosses,
+            },
+        )
     db.refresh(shift)
     return ShiftOut.model_validate(shift)
 
@@ -124,39 +177,73 @@ def update_shift(
     has_explicit_crosses = "crosses_midnight" in data
     explicit_crosses = data.pop("crosses_midnight", None)
     times_updated = "start_time" in data or "end_time" in data
-    for field, val in data.items():
-        setattr(shift, field, val)
 
-    if has_explicit_crosses:
-        shift.crosses_midnight = _derive_crosses_midnight(
-            shift.start_time, shift.end_time, explicit_crosses
-        )
-    elif times_updated:
-        shift.crosses_midnight = _derive_crosses_midnight(
-            shift.start_time, shift.end_time
-        )
-
-    if pol_data is not None:
-        pol = (
-            db.execute(select(ShiftPolicy).where(ShiftPolicy.shift_id == shift.id))
+    if "name" in data and data["name"] is not None:
+        dup = (
+            db.execute(
+                select(Shift).where(
+                    Shift.organization_id == auth.organization_id,
+                    Shift.name == data["name"],
+                    Shift.id != shift.id,
+                )
+            )
             .scalars()
             .first()
         )
-        if pol:
-            for field, val in pol_data.items():
-                setattr(pol, field, val)
+        if dup:
+            raise ConflictError("A shift with this name already exists in your organization.")
 
-    record_audit_log(
-        db,
-        action="shift.updated",
-        entity_type="shift",
-        entity_id=str(shift.id),
-        organization_id=auth.organization_id,
-        actor_user_id=auth.user.id,
-        actor_email=auth.user.email,
-        metadata={"name": shift.name, "crosses_midnight": shift.crosses_midnight},
-    )
-    db.commit()
+    candidate_start = data.get("start_time", shift.start_time)
+    candidate_end = data.get("end_time", shift.end_time)
+    if candidate_start == candidate_end:
+        raise ValidationError("Shift start_time and end_time cannot be identical.")
+
+    previous_snapshot = {
+        "name": shift.name,
+        "start_time": shift.start_time.strftime("%H:%M"),
+        "end_time": shift.end_time.strftime("%H:%M"),
+        "crosses_midnight": shift.crosses_midnight,
+    }
+
+    with _handle_shift_name_conflict(db):
+        for field, val in data.items():
+            setattr(shift, field, val)
+
+        if has_explicit_crosses:
+            shift.crosses_midnight = _derive_crosses_midnight(
+                shift.start_time, shift.end_time, explicit_crosses
+            )
+        elif times_updated:
+            shift.crosses_midnight = _derive_crosses_midnight(
+                shift.start_time, shift.end_time
+            )
+
+        if pol_data is not None:
+            pol = (
+                db.execute(select(ShiftPolicy).where(ShiftPolicy.shift_id == shift.id))
+                .scalars()
+                .first()
+            )
+            if pol:
+                for field, val in pol_data.items():
+                    setattr(pol, field, val)
+
+        record_audit_log(
+            db,
+            action="shift.updated",
+            entity_type="shift",
+            entity_id=str(shift.id),
+            organization_id=auth.organization_id,
+            actor_user_id=auth.user.id,
+            actor_email=auth.user.email,
+            metadata={
+                "previous": previous_snapshot,
+                "name": shift.name,
+                "start_time": shift.start_time.strftime("%H:%M"),
+                "end_time": shift.end_time.strftime("%H:%M"),
+                "crosses_midnight": shift.crosses_midnight,
+            },
+        )
     db.refresh(shift)
     return ShiftOut.model_validate(shift)
 

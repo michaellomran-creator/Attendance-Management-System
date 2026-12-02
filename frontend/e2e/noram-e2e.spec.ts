@@ -790,4 +790,71 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     });
     expect(nextCi.ok()).toBeTruthy();
   });
+
+  test("G: Org Admin creates overnight shift with custom times, edits existing shift times across reload, and preserves assignments", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    await page.goto("/shifts");
+    await expect(page.getByRole("heading", { name: "Shifts & Schedules" })).toBeVisible();
+
+    // 1. Create overnight shift (22:00 - 06:00) -> auto-derives crosses_midnight
+    await page.getByPlaceholder("Shift Name (e.g. Night Shift)").fill("Overnight Gate");
+    await page.locator("#create-shift-start").fill("22:00");
+    await page.locator("#create-shift-end").fill("06:00");
+    await expect(page.getByText(/22:00 – 06:00 \(24h • Overnight \(\+1d\) • 8h\)/)).toBeVisible();
+    await page.getByRole("button", { name: "Save Shift" }).click();
+
+    await expect(page.getByText(/Created shift 'Overnight Gate' \(22:00 – 06:00\)/i)).toBeVisible();
+    const overnightRow = page.locator("table").first().locator("tr", { hasText: "Overnight Gate" });
+    await expect(overnightRow).toContainText("22:00 – 06:00 (+1d)");
+    await expect(overnightRow).toContainText("Yes (Next Day)");
+
+    // 2. Edit Overnight Gate name and times -> 21:30 - 05:45
+    await overnightRow.getByRole("button", { name: "Edit Overnight Gate" }).click();
+    await expect(page.getByRole("heading", { name: "Edit Shift" })).toBeVisible();
+    await page.locator("#edit-shift-name").fill("Gate Security Night");
+    await page.locator("#edit-shift-start").fill("21:30");
+    await page.locator("#edit-shift-end").fill("05:45");
+    await page.getByRole("button", { name: "Save Changes" }).click();
+
+    await expect(page.getByText(/Updated shift 'Gate Security Night' \(21:30 – 05:45\)/i)).toBeVisible();
+
+    // 3. Edit Morning Shift (which already has HTL-001 assignment) -> 07:30 - 16:30
+    const morningRow = page.locator("table").first().locator("tr", { hasText: "Morning Shift" });
+    await morningRow.getByRole("button", { name: "Edit Morning Shift" }).click();
+    await page.locator("#edit-shift-start").fill("07:30");
+    await page.locator("#edit-shift-end").fill("16:30");
+    await page.getByRole("button", { name: "Save Changes" }).click();
+    await expect(page.getByText(/Updated shift 'Morning Shift' \(07:30 – 16:30\)/i)).toBeVisible();
+
+    // 4. Reload and confirm persisted times + intact assignments
+    await page.reload();
+    const reloadedNight = page.locator("table").first().locator("tr", { hasText: "Gate Security Night" });
+    await expect(reloadedNight).toContainText("21:30 – 05:45 (+1d)");
+    await expect(reloadedNight).toContainText("Yes (Next Day)");
+
+    const reloadedMorning = page.locator("table").first().locator("tr", { hasText: "Morning Shift" });
+    await expect(reloadedMorning).toContainText("07:30 – 16:30");
+    await expect(reloadedMorning).toContainText("No");
+
+    const assignmentsTable = page.locator("table").nth(1);
+    await expect(
+      assignmentsTable.locator("tr", { hasText: "Morning Shift" }).filter({ hasText: "Mekdes Tadesse" })
+    ).toBeVisible();
+
+    // 5. Validation rejects identical start and end times inside edit modal
+    await reloadedNight.getByRole("button", { name: "Edit Gate Security Night" }).click();
+    await page.locator("#edit-shift-start").fill("10:00");
+    await page.locator("#edit-shift-end").fill("10:00");
+    await page.getByRole("button", { name: "Save Changes" }).click();
+    await expect(page.getByRole("alert").getByText("Start time and end time cannot be identical.")).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+  });
 });

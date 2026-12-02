@@ -1,7 +1,14 @@
 from datetime import date, datetime, time
 from typing import List, Optional
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _clean_shift_name(value: str) -> str:
+    cleaned = value.strip()
+    if len(cleaned) < 2 or len(cleaned) > 120:
+        raise ValueError("Shift name must be between 2 and 120 characters.")
+    return cleaned
 
 
 class ShiftPolicyIn(BaseModel):
@@ -29,10 +36,24 @@ class ShiftCreate(BaseModel):
     overtime_threshold_minutes: int = Field(default=30, ge=0, le=240)
     policy: Optional[ShiftPolicyIn] = None
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _clean_shift_name(value)
+
+    @model_validator(mode="after")
+    def validate_time_window(self) -> "ShiftCreate":
+        if self.start_time == self.end_time:
+            raise ValueError("Shift start_time and end_time cannot be identical.")
+        return self
+
 
 class ShiftUpdate(BaseModel):
-    name: Optional[str] = None
-    shift_type: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    shift_type: Optional[str] = Field(
+        default=None,
+        pattern="^(morning|afternoon|night|general|rotating|custom)$",
+    )
     start_time: Optional[time] = None
     end_time: Optional[time] = None
     crosses_midnight: Optional[bool] = None
@@ -45,6 +66,23 @@ class ShiftUpdate(BaseModel):
     overtime_threshold_minutes: Optional[int] = Field(default=None, ge=0, le=240)
     is_active: Optional[bool] = None
     policy: Optional[ShiftPolicyIn] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return _clean_shift_name(value)
+
+    @model_validator(mode="after")
+    def validate_time_pair(self) -> "ShiftUpdate":
+        if (
+            self.start_time is not None
+            and self.end_time is not None
+            and self.start_time == self.end_time
+        ):
+            raise ValueError("Shift start_time and end_time cannot be identical.")
+        return self
 
 
 class ShiftOut(BaseModel):
