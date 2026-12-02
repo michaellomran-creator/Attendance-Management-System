@@ -1,7 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 import uuid
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
@@ -27,6 +26,7 @@ from app.schemas.attendance import (
     TerminalPunchResponse,
 )
 from app.services.attendance_service import (
+    _org_zone,
     get_portal_context,
     perform_portal_attendance,
 )
@@ -76,7 +76,8 @@ def get_dashboard_metrics(
     db: Session = Depends(get_db),
 ) -> DashboardMetricsOut:
     org = db.get(Organization, auth.organization_id)
-    tz = ZoneInfo(org.timezone if org else "Africa/Addis_Ababa")
+    tz_name = org.timezone if org and org.timezone else "Africa/Addis_Ababa"
+    tz = _org_zone(tz_name)
     today = datetime.now(timezone.utc).astimezone(tz).date()
 
     emp_query = select(Employee).where(

@@ -6,12 +6,15 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 def _validate_timezone(value: Optional[str]) -> Optional[str]:
+    """Validate that a non-null timezone string is a recognized IANA zone identifier."""
     if value is None:
         return None
     cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Invalid timezone: timezone cannot be empty")
     try:
         ZoneInfo(cleaned)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError(f"Invalid timezone: {cleaned}") from exc
     return cleaned
 

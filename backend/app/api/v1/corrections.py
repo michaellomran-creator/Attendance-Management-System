@@ -12,7 +12,12 @@ from app.core.dependencies import (
     require_org_member,
     require_permissions,
 )
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
+from app.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from app.models.attendance import AttendanceEvent, AttendanceSession
 from app.models.employee import Employee
 from app.models.requests import AttendanceCorrectionRequest, Notification
@@ -21,7 +26,13 @@ from app.schemas.requests import (
     CorrectionRequestOut,
     CorrectionRequestReview,
 )
-from app.services.attendance_service import _upsert_daily_summary
+from app.services.attendance_service import (
+    _as_utc,
+    _upsert_daily_summary,
+    recalculate_attendance_session,
+    resolve_employee_shift,
+    validate_session_breaks_within_window,
+)
 from app.services.audit_service import record_audit_log
 
 router = APIRouter(prefix="/corrections", tags=["Attendance Corrections"])
@@ -147,6 +158,27 @@ def submit_correction_request(
             f"Employee status is '{emp.employment_status}' and cannot submit correction requests"
         )
 
+    if payload.correction_type == "missed_check_in" and payload.requested_check_in_at is None:
+        raise ValidationError(
+            "requested_check_in_at is required for missed_check_in corrections"
+        )
+    if payload.correction_type == "missed_check_out" and payload.requested_check_out_at is None:
+        raise ValidationError(
+            "requested_check_out_at is required for missed_check_out corrections"
+        )
+    if (
+        payload.correction_type == "time_adjustment"
+        and payload.requested_check_in_at is None
+        and payload.requested_check_out_at is None
+    ):
+        raise ValidationError(
+            "At least one of requested_check_in_at or requested_check_out_at is required"
+        )
+    if payload.session_id is None and payload.requested_check_in_at is None:
+        raise ValidationError(
+            "requested_check_in_at is required when session_id is not provided"
+        )
+
     snapshot = {}
     if payload.session_id:
         session = db.get(AttendanceSession, payload.session_id)
@@ -154,9 +186,29 @@ def submit_correction_request(
             raise NotFoundError("Attendance session not found")
         if session.employee_id != emp.id:
             raise ForbiddenError("Cannot request correction for another employee's session")
+        effective_in = (
+            _as_utc(payload.requested_check_in_at)
+            if payload.requested_check_in_at is not None
+            else _as_utc(session.check_in_at)
+        )
+        effective_out = (
+            _as_utc(payload.requested_check_out_at)
+            if payload.requested_check_out_at is not None
+            else (_as_utc(session.check_out_at) if session.check_out_at is not None else None)
+        )
+        if effective_out is not None and effective_out < effective_in:
+            raise ValidationError("Check-out time cannot be earlier than check-in time")
+        validate_session_breaks_within_window(
+            db,
+            session_id=session.id,
+            check_in_utc=effective_in,
+            check_out_utc=effective_out,
+        )
         snapshot = {
-            "check_in_at": session.check_in_at.isoformat(),
-            "check_out_at": session.check_out_at.isoformat() if session.check_out_at else None,
+            "check_in_at": _as_utc(session.check_in_at).isoformat(),
+            "check_out_at": _as_utc(session.check_out_at).isoformat()
+            if session.check_out_at
+            else None,
             "status": session.status,
         }
 
@@ -216,6 +268,83 @@ def review_correction_request(
         if not emp or not emp.department_id or emp.department_id not in auth.assigned_department_ids:
             raise ForbiddenError("Not authorized to review corrections for this department")
 
+    if not emp:
+        raise NotFoundError("Employee not found for correction request")
+
+    # Validate approval prerequisites BEFORE mutating req or any attendance session
+    target_session: Optional[AttendanceSession] = None
+    resolved_check_in: Optional[datetime] = None
+    resolved_check_out: Optional[datetime] = None
+
+    if payload.status == "approved":
+        if req.session_id:
+            target_session = db.get(AttendanceSession, req.session_id)
+            if not target_session or target_session.organization_id != auth.organization_id:
+                raise NotFoundError("Referenced attendance session not found")
+            if target_session.employee_id != req.employee_id:
+                raise ValidationError(
+                    "Referenced attendance session does not belong to this employee"
+                )
+            if req.requested_check_in_at is None and req.requested_check_out_at is None:
+                raise ValidationError(
+                    "Correction request does not specify check-in or check-out timestamps"
+                )
+            resolved_check_in = (
+                _as_utc(req.requested_check_in_at)
+                if req.requested_check_in_at is not None
+                else _as_utc(target_session.check_in_at)
+            )
+            resolved_check_out = (
+                _as_utc(req.requested_check_out_at)
+                if req.requested_check_out_at is not None
+                else (
+                    _as_utc(target_session.check_out_at)
+                    if target_session.check_out_at is not None
+                    else None
+                )
+            )
+            if resolved_check_out is not None and resolved_check_out < resolved_check_in:
+                raise ValidationError(
+                    "Check-out time cannot be earlier than check-in time"
+                )
+            validate_session_breaks_within_window(
+                db,
+                session_id=target_session.id,
+                check_in_utc=resolved_check_in,
+                check_out_utc=resolved_check_out,
+            )
+        else:
+            if req.requested_check_in_at is None:
+                raise ValidationError(
+                    "Correction request without a session must include requested_check_in_at"
+                )
+            resolved_check_in = _as_utc(req.requested_check_in_at)
+            resolved_check_out = (
+                _as_utc(req.requested_check_out_at)
+                if req.requested_check_out_at is not None
+                else None
+            )
+            if resolved_check_out is not None and resolved_check_out < resolved_check_in:
+                raise ValidationError(
+                    "Check-out time cannot be earlier than check-in time"
+                )
+            if resolved_check_out is None:
+                existing_open = (
+                    db.execute(
+                        select(AttendanceSession).where(
+                            AttendanceSession.organization_id == auth.organization_id,
+                            AttendanceSession.employee_id == req.employee_id,
+                            AttendanceSession.is_open.is_(True),
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing_open:
+                    raise ConflictError(
+                        "Employee already has an open check-in session; cannot create another without a check-out time"
+                    )
+
     now = datetime.now(timezone.utc)
     req.status = payload.status
     req.reviewed_by_user_id = auth.user.id
@@ -223,64 +352,66 @@ def review_correction_request(
     req.reviewer_comment = payload.reviewer_comment
 
     if payload.status == "approved":
-        if req.session_id:
-            session = db.get(AttendanceSession, req.session_id)
-            if session:
-                if req.requested_check_in_at:
-                    session.check_in_at = req.requested_check_in_at
-                if req.requested_check_out_at:
-                    session.check_out_at = req.requested_check_out_at
-                    session.is_open = False
-                if session.check_out_at:
-                    gross = max(
-                        0,
-                        int((session.check_out_at - session.check_in_at).total_seconds() // 60),
-                    )
-                    session.gross_minutes = gross
-                    session.net_minutes = max(0, gross - session.break_minutes)
-                    session.status = "present"
-                db.add(
-                    AttendanceEvent(
-                        organization_id=auth.organization_id,
-                        session_id=session.id,
-                        employee_id=req.employee_id,
-                        event_type="correction",
-                        event_timestamp=now,
-                        source="admin_correction",
-                        metadata_json={
-                            "correction_request_id": str(req.id),
-                            "original_snapshot": req.original_snapshot,
-                            "reason": req.reason,
-                            "reviewer_comment": payload.reviewer_comment,
-                        },
-                    )
-                )
-        elif req.requested_check_in_at:
-            check_out = req.requested_check_out_at
-            gross = (
-                max(0, int((check_out - req.requested_check_in_at).total_seconds() // 60))
-                if check_out
-                else 0
+        assert resolved_check_in is not None
+        if target_session is not None:
+            recalculate_attendance_session(
+                db,
+                session=target_session,
+                check_in_utc=resolved_check_in,
+                check_out_utc=resolved_check_out,
             )
-            new_session = AttendanceSession(
-                organization_id=auth.organization_id,
-                employee_id=req.employee_id,
-                work_date=req.target_date,
-                check_in_at=req.requested_check_in_at,
-                check_out_at=check_out,
-                status="present" if check_out else "incomplete",
-                is_open=check_out is None,
-                gross_minutes=gross,
-                net_minutes=gross,
-                notes=f"Created via approved correction {req.id}",
-            )
-            db.add(new_session)
-            db.flush()
             db.add(
                 AttendanceEvent(
                     organization_id=auth.organization_id,
-                    session_id=new_session.id,
+                    session_id=target_session.id,
                     employee_id=req.employee_id,
+                    location_id=target_session.location_id,
+                    event_type="correction",
+                    event_timestamp=now,
+                    source="admin_correction",
+                    metadata_json={
+                        "correction_request_id": str(req.id),
+                        "original_snapshot": req.original_snapshot,
+                        "reason": req.reason,
+                        "reviewer_comment": payload.reviewer_comment,
+                    },
+                )
+            )
+        else:
+            shift = resolve_employee_shift(
+                db,
+                organization_id=auth.organization_id,
+                employee=emp,
+                target_date=req.target_date,
+            )
+            target_session = AttendanceSession(
+                organization_id=auth.organization_id,
+                employee_id=req.employee_id,
+                shift_id=shift.id if shift else None,
+                location_id=emp.location_id,
+                work_date=req.target_date,
+                check_in_at=resolved_check_in,
+                check_out_at=resolved_check_out,
+                status="incomplete",
+                is_open=resolved_check_out is None,
+                notes=f"Created via approved correction {req.id}",
+            )
+            db.add(target_session)
+            db.flush()
+            recalculate_attendance_session(
+                db,
+                session=target_session,
+                check_in_utc=resolved_check_in,
+                check_out_utc=resolved_check_out,
+            )
+            if resolved_check_out is None:
+                target_session.status = "incomplete"
+            db.add(
+                AttendanceEvent(
+                    organization_id=auth.organization_id,
+                    session_id=target_session.id,
+                    employee_id=req.employee_id,
+                    location_id=target_session.location_id,
                     event_type="correction",
                     event_timestamp=now,
                     source="admin_correction",
@@ -290,11 +421,12 @@ def review_correction_request(
                     },
                 )
             )
+
         _upsert_daily_summary(
             db,
             organization_id=auth.organization_id,
             employee_id=req.employee_id,
-            summary_date=req.target_date,
+            summary_date=target_session.work_date,
         )
 
     if emp and emp.user_id:

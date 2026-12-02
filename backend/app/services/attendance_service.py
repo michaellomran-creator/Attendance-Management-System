@@ -1,7 +1,10 @@
 from datetime import date, datetime, time, timedelta, timezone
+import logging
 from typing import Optional
 import uuid
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
@@ -14,6 +17,7 @@ from app.core.exceptions import (
     NotFoundError,
     TooManyRequestsError,
     UnauthorizedError,
+    ValidationError,
 )
 from app.core.security import rate_limiter, verify_secret
 from app.models.attendance import (
@@ -35,14 +39,225 @@ from app.schemas.attendance import (
 
 
 def _org_zone(tz_name: str) -> ZoneInfo:
+    """Resolve an organization IANA timezone with safe fallback to UTC on invalid values."""
     try:
         return ZoneInfo(tz_name)
     except Exception:
+        logger.warning("Invalid organization timezone %r encountered; falling back to UTC", tz_name)
         return ZoneInfo("UTC")
 
 
 def _as_utc(dt: datetime) -> datetime:
+    """Normalize a naive (SQLite-read) or aware datetime to UTC."""
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def validate_session_breaks_within_window(
+    db: Session,
+    *,
+    session_id: uuid.UUID,
+    check_in_utc: datetime,
+    check_out_utc: Optional[datetime],
+) -> None:
+    """Ensure all session breaks fall within the corrected [check_in_utc, check_out_utc] interval."""
+    breaks = (
+        db.execute(select(BreakRecord).where(BreakRecord.session_id == session_id))
+        .scalars()
+        .all()
+    )
+    for br in breaks:
+        b_start = _as_utc(br.break_start_at)
+        if b_start < check_in_utc:
+            raise ValidationError(
+                "Corrected check-in time cannot be later than a recorded break start time"
+            )
+        if check_out_utc is not None:
+            if br.is_open and check_out_utc < b_start:
+                raise ValidationError(
+                    "Corrected check-out time cannot be earlier than an open break start time"
+                )
+            if br.break_end_at is not None and _as_utc(br.break_end_at) > check_out_utc:
+                raise ValidationError(
+                    "Corrected check-out time cannot be earlier than a recorded break end time"
+                )
+
+
+def evaluate_check_in_lateness(
+    shift: Optional[Shift],
+    work_date: date,
+    check_in_utc: datetime,
+    tz: ZoneInfo,
+) -> tuple[bool, int, str]:
+    """Compute lateness flag, minutes late, and initial status using shift grace rules."""
+    if not shift:
+        return False, 0, "present"
+    start_utc, _ = _shift_window_utc(shift, work_date, tz)
+    deadline = start_utc + timedelta(minutes=shift.grace_period_minutes)
+    if check_in_utc > deadline:
+        late_minutes = max(1, int((check_in_utc - start_utc).total_seconds() // 60))
+        return True, late_minutes, "late"
+    return False, 0, "on_time"
+
+
+def recalculate_session_completion(
+    db: Session,
+    *,
+    session: AttendanceSession,
+    check_in_utc: datetime,
+    check_out_utc: datetime,
+    tz: ZoneInfo,
+    org_settings: Optional[OrganizationSettings],
+    shift: Optional[Shift],
+    policy: Optional[ShiftPolicy],
+) -> None:
+    """Apply break closure, gross/net/break/early-departure/overtime math to a closed session."""
+    open_break = (
+        db.execute(
+            select(BreakRecord).where(
+                BreakRecord.session_id == session.id,
+                BreakRecord.is_open.is_(True),
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if open_break:
+        open_break_start = _as_utc(open_break.break_start_at)
+        if check_out_utc < open_break_start:
+            raise ValidationError(
+                "Check-out time cannot be earlier than an open break start time"
+            )
+        open_break.break_end_at = check_out_utc
+        open_break.duration_minutes = max(
+            0, int((check_out_utc - open_break_start).total_seconds() // 60)
+        )
+        open_break.is_open = False
+
+    breaks = (
+        db.execute(select(BreakRecord).where(BreakRecord.session_id == session.id))
+        .scalars()
+        .all()
+    )
+    total_break_minutes = sum(b.duration_minutes for b in breaks)
+    gross_minutes = max(0, int((check_out_utc - check_in_utc).total_seconds() // 60))
+
+    if policy and policy.auto_deduct_break and total_break_minutes == 0 and shift:
+        if gross_minutes > shift.break_duration_minutes:
+            total_break_minutes = shift.break_duration_minutes
+
+    net_minutes = max(0, gross_minutes - total_break_minutes)
+
+    is_early = False
+    early_minutes = 0
+    overtime_minutes = 0
+    overtime_approved = False
+
+    expected_minutes = (
+        shift.expected_work_minutes
+        if shift
+        else (org_settings.default_expected_work_minutes if org_settings else 480)
+    )
+    overtime_threshold = shift.overtime_threshold_minutes if shift else 30
+
+    if shift:
+        _, shift_end_utc = _shift_window_utc(shift, session.work_date, tz)
+        early_limit = shift_end_utc - timedelta(
+            minutes=shift.early_departure_threshold_minutes
+        )
+        if check_out_utc < early_limit:
+            is_early = True
+            early_minutes = max(1, int((shift_end_utc - check_out_utc).total_seconds() // 60))
+
+    overtime_eligible = (
+        policy.overtime_eligible
+        if policy
+        else (org_settings.overtime_enabled if org_settings else True)
+    )
+    if overtime_eligible and net_minutes > expected_minutes + overtime_threshold:
+        overtime_minutes = net_minutes - expected_minutes
+        requires_approval = (
+            policy.overtime_requires_approval
+            if policy
+            else (org_settings.overtime_requires_approval if org_settings else True)
+        )
+        overtime_approved = not requires_approval
+
+    final_status = "late" if session.is_late else "present"
+    if is_early and not session.is_late:
+        final_status = "early_departure"
+    elif overtime_minutes > 0 and not session.is_late:
+        final_status = "overtime"
+
+    session.check_in_at = check_in_utc
+    session.check_out_at = check_out_utc
+    session.is_open = False
+    session.gross_minutes = gross_minutes
+    session.break_minutes = total_break_minutes
+    session.net_minutes = net_minutes
+    session.is_early_departure = is_early
+    session.early_departure_minutes = early_minutes
+    session.overtime_minutes = overtime_minutes
+    session.overtime_approved = overtime_approved
+    session.status = final_status
+
+
+def recalculate_attendance_session(
+    db: Session,
+    *,
+    session: AttendanceSession,
+    check_in_utc: datetime,
+    check_out_utc: Optional[datetime],
+) -> None:
+    """Recalculate lateness, break, duration, overtime, and status on an AttendanceSession."""
+    org = db.get(Organization, session.organization_id)
+    org_settings = (
+        db.execute(
+            select(OrganizationSettings).where(
+                OrganizationSettings.organization_id == session.organization_id
+            )
+        )
+        .scalars()
+        .first()
+    )
+    tz = _org_zone(org.timezone if org and org.timezone else "Africa/Addis_Ababa")
+    shift = db.get(Shift, session.shift_id) if session.shift_id else None
+    policy = (
+        db.execute(select(ShiftPolicy).where(ShiftPolicy.shift_id == shift.id))
+        .scalars()
+        .first()
+        if shift
+        else None
+    )
+
+    is_late, late_minutes, check_in_status = evaluate_check_in_lateness(
+        shift, session.work_date, check_in_utc, tz
+    )
+    session.check_in_at = check_in_utc
+    session.is_late = is_late
+    session.late_minutes = late_minutes
+
+    if check_out_utc is None:
+        session.check_out_at = None
+        session.is_open = True
+        session.gross_minutes = 0
+        session.net_minutes = 0
+        session.is_early_departure = False
+        session.early_departure_minutes = 0
+        session.overtime_minutes = 0
+        session.overtime_approved = False
+        session.status = check_in_status
+        return
+
+    recalculate_session_completion(
+        db,
+        session=session,
+        check_in_utc=check_in_utc,
+        check_out_utc=check_out_utc,
+        tz=tz,
+        org_settings=org_settings,
+        shift=shift,
+        policy=policy,
+    )
 
 
 def resolve_employee_shift(
@@ -463,29 +678,17 @@ def perform_check_in(
         )
     )
 
-    is_late = False
-    late_minutes = 0
-    status_label = "on_time"
-
-    if shift:
+    if shift and shift.crosses_midnight and local_now.time() < shift.end_time:
         # Handle overnight shift: if employee checks in early morning (e.g., 01:00) for a 22:00 shift,
         # check if previous day's shift window is still active.
-        start_utc, _ = _shift_window_utc(shift, work_date, tz)
-        if shift.crosses_midnight and local_now.time() < shift.end_time:
-            prev_date = work_date - timedelta(days=1)
-            prev_start_utc, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
-            if now <= prev_end_utc:
-                work_date = prev_date
-                start_utc = prev_start_utc
+        prev_date = work_date - timedelta(days=1)
+        _, prev_end_utc = _shift_window_utc(shift, prev_date, tz)
+        if now <= prev_end_utc:
+            work_date = prev_date
 
-        grace = shift.grace_period_minutes
-        deadline = start_utc + timedelta(minutes=grace)
-        if now > deadline:
-            is_late = True
-            late_minutes = max(1, int((now - start_utc).total_seconds() // 60))
-            status_label = "late"
-    else:
-        status_label = "present"
+    is_late, late_minutes, status_label = evaluate_check_in_lateness(
+        shift, work_date, now, tz
+    )
 
     effective_location_id = (
         terminal.location_id if terminal and terminal.location_id else location_id or employee.location_id
@@ -589,34 +792,6 @@ def perform_check_out(
     if expected_shift_id is not None and open_session.shift_id != expected_shift_id:
         raise ForbiddenError("Selected shift does not match your active check-in shift.")
 
-    # Auto-close any open break on check-out
-    open_break = (
-        db.execute(
-            select(BreakRecord).where(
-                BreakRecord.session_id == open_session.id,
-                BreakRecord.is_open.is_(True),
-            )
-        )
-        .scalars()
-        .first()
-    )
-    if open_break:
-        open_break.break_end_at = now
-        open_break.duration_minutes = max(
-            0, int((now - _as_utc(open_break.break_start_at)).total_seconds() // 60)
-        )
-        open_break.is_open = False
-
-    breaks = (
-        db.execute(
-            select(BreakRecord).where(BreakRecord.session_id == open_session.id)
-        )
-        .scalars()
-        .all()
-    )
-    total_break_minutes = sum(b.duration_minutes for b in breaks)
-    gross_minutes = max(0, int((now - _as_utc(open_session.check_in_at)).total_seconds() // 60))
-
     org = db.get(Organization, organization_id)
     org_settings = (
         db.execute(
@@ -627,7 +802,7 @@ def perform_check_out(
         .scalars()
         .first()
     )
-    tz = _org_zone(org.timezone if org else "Africa/Addis_Ababa")
+    tz = _org_zone(org.timezone if org and org.timezone else "Africa/Addis_Ababa")
 
     shift = db.get(Shift, open_session.shift_id) if open_session.shift_id else None
     policy = (
@@ -638,65 +813,16 @@ def perform_check_out(
         else None
     )
 
-    if policy and policy.auto_deduct_break and total_break_minutes == 0 and shift:
-        if gross_minutes > shift.break_duration_minutes:
-            total_break_minutes = shift.break_duration_minutes
-
-    net_minutes = max(0, gross_minutes - total_break_minutes)
-
-    is_early = False
-    early_minutes = 0
-    overtime_minutes = 0
-    overtime_approved = False
-
-    expected_minutes = (
-        shift.expected_work_minutes
-        if shift
-        else (org_settings.default_expected_work_minutes if org_settings else 480)
+    recalculate_session_completion(
+        db,
+        session=open_session,
+        check_in_utc=_as_utc(open_session.check_in_at),
+        check_out_utc=now,
+        tz=tz,
+        org_settings=org_settings,
+        shift=shift,
+        policy=policy,
     )
-    overtime_threshold = shift.overtime_threshold_minutes if shift else 30
-
-    if shift:
-        _, shift_end_utc = _shift_window_utc(shift, open_session.work_date, tz)
-        early_limit = shift_end_utc - timedelta(
-            minutes=shift.early_departure_threshold_minutes
-        )
-        if now < early_limit:
-            is_early = True
-            early_minutes = max(1, int((shift_end_utc - now).total_seconds() // 60))
-
-    overtime_eligible = (
-        policy.overtime_eligible
-        if policy
-        else (org_settings.overtime_enabled if org_settings else True)
-    )
-    if overtime_eligible and net_minutes > expected_minutes + overtime_threshold:
-        overtime_minutes = net_minutes - expected_minutes
-        requires_approval = (
-            policy.overtime_requires_approval
-            if policy
-            else (org_settings.overtime_requires_approval if org_settings else True)
-        )
-        overtime_approved = not requires_approval
-
-    final_status = open_session.status
-    if is_early and not open_session.is_late:
-        final_status = "early_departure"
-    elif overtime_minutes > 0 and not open_session.is_late:
-        final_status = "overtime"
-    elif not open_session.is_late:
-        final_status = "present"
-
-    open_session.check_out_at = now
-    open_session.is_open = False
-    open_session.gross_minutes = gross_minutes
-    open_session.break_minutes = total_break_minutes
-    open_session.net_minutes = net_minutes
-    open_session.is_early_departure = is_early
-    open_session.early_departure_minutes = early_minutes
-    open_session.overtime_minutes = overtime_minutes
-    open_session.overtime_approved = overtime_approved
-    open_session.status = final_status
 
     db.add(
         AttendanceEvent(
@@ -709,10 +835,10 @@ def perform_check_out(
             event_timestamp=now,
             source=source,
             metadata_json={
-                "gross_minutes": gross_minutes,
-                "break_minutes": total_break_minutes,
-                "net_minutes": net_minutes,
-                "overtime_minutes": overtime_minutes,
+                "gross_minutes": open_session.gross_minutes,
+                "break_minutes": open_session.break_minutes,
+                "net_minutes": open_session.net_minutes,
+                "overtime_minutes": open_session.overtime_minutes,
             },
         )
     )
@@ -733,12 +859,12 @@ def perform_check_out(
         employee_name=full_name,
         employee_code=employee.employee_code,
         recorded_at_utc=now,
-        status=final_status,
+        status=open_session.status,
         message=f"Check-out recorded for {full_name}",
         session_id=open_session.id,
-        gross_minutes=gross_minutes,
-        break_minutes=total_break_minutes,
-        net_minutes=net_minutes,
+        gross_minutes=open_session.gross_minutes,
+        break_minutes=open_session.break_minutes,
+        net_minutes=open_session.net_minutes,
     )
 
 

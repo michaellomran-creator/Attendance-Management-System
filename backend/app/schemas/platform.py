@@ -20,6 +20,14 @@ class OrganizationOnboardRequest(BaseModel):
     admin_email: EmailStr
     admin_password: str = Field(min_length=8, max_length=128)
 
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: str) -> str:
+        validated = _validate_timezone(v)
+        if not validated:
+            raise ValueError("Timezone is required")
+        return validated
+
 
 class OrganizationStatusUpdate(BaseModel):
     status: str = Field(pattern="^(active|suspended|inactive)$")

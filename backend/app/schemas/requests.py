@@ -1,7 +1,7 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Optional
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LeaveTypeCreate(BaseModel):
@@ -62,6 +62,29 @@ class CorrectionRequestCreate(BaseModel):
     requested_check_in_at: Optional[datetime] = None
     requested_check_out_at: Optional[datetime] = None
     reason: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("requested_check_in_at", "requested_check_out_at")
+    @classmethod
+    def normalize_utc_timestamp(cls, value: Optional[datetime]) -> Optional[datetime]:
+        """Require timezone-aware timestamps and normalize them to UTC."""
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Timestamps must include a timezone offset or 'Z' (UTC)")
+        return value.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def validate_timestamp_order(self) -> "CorrectionRequestCreate":
+        """Ensure check-out is not earlier than check-in when both are supplied."""
+        if (
+            self.requested_check_in_at is not None
+            and self.requested_check_out_at is not None
+            and self.requested_check_out_at < self.requested_check_in_at
+        ):
+            raise ValueError(
+                "requested_check_out_at cannot be earlier than requested_check_in_at"
+            )
+        return self
 
 
 class CorrectionRequestReview(BaseModel):

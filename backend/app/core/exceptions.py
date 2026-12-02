@@ -41,6 +41,11 @@ class ConflictError(AppException):
         super().__init__(message, status.HTTP_409_CONFLICT, "conflict")
 
 
+class ValidationError(AppException):
+    def __init__(self, message: str = "Validation failed") -> None:
+        super().__init__(message, status.HTTP_422_UNPROCESSABLE_CONTENT, "validation_error")
+
+
 class TooManyRequestsError(AppException):
     def __init__(self, message: str = "Too many attempts. Please try again later.") -> None:
         super().__init__(message, status.HTTP_429_TOO_MANY_REQUESTS, "rate_limited")
@@ -66,7 +71,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             for err in exc.errors()
         ]
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={
                 "detail": "Validation failed",
                 "code": "validation_error",
