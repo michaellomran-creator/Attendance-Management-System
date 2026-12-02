@@ -12,7 +12,7 @@ from app.core.dependencies import (
     require_org_member,
     require_permissions,
 )
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from app.models.employee import Employee
 from app.models.organization import Department
 from app.models.requests import LeaveRequest, LeaveType, Notification
@@ -185,24 +185,47 @@ def list_leave_requests(
 )
 def submit_leave_request(
     payload: LeaveRequestCreate,
-    auth: AuthContext = Depends(require_permissions("leave:request")),
+    auth: AuthContext = Depends(require_permissions("leave:request", "leave:approve")),
     db: Session = Depends(get_db),
 ) -> LeaveRequestOut:
     if payload.end_date < payload.start_date:
-        raise ConflictError("End date cannot be earlier than start date")
+        raise ValidationError("End date cannot be earlier than start date")
 
-    emp = (
-        db.execute(
-            select(Employee).where(
-                Employee.organization_id == auth.organization_id,
-                Employee.user_id == auth.user.id,
-            )
-        )
-        .scalars()
-        .first()
+    can_manage_other = any(
+        perm in auth.permissions
+        for perm in ("leave:approve", "leave:view_all", "leave:view_department")
     )
-    if not emp:
-        raise NotFoundError("No employee profile linked to your user account")
+
+    if payload.employee_id is not None:
+        emp = db.get(Employee, payload.employee_id)
+        if not emp or emp.organization_id != auth.organization_id:
+            raise NotFoundError("Employee not found in your organization")
+        if not can_manage_other:
+            if not emp.user_id or emp.user_id != auth.user.id:
+                raise ForbiddenError(
+                    "You are not authorized to submit leave requests for other employees"
+                )
+        elif "leave:view_all" not in auth.permissions:
+            if not emp.department_id or emp.department_id not in auth.assigned_department_ids:
+                raise ForbiddenError(
+                    "You are not authorized to submit leave requests for this department"
+                )
+    else:
+        emp = (
+            db.execute(
+                select(Employee).where(
+                    Employee.organization_id == auth.organization_id,
+                    Employee.user_id == auth.user.id,
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if not emp:
+            if can_manage_other:
+                raise ValidationError("Please select an employee for this leave request")
+            raise NotFoundError("No employee profile linked to your user account")
+
     if emp.employment_status != "active":
         raise ForbiddenError(
             f"Employee status is '{emp.employment_status}' and cannot submit leave requests"
@@ -211,6 +234,14 @@ def submit_leave_request(
     lt = db.get(LeaveType, payload.leave_type_id)
     if not lt or lt.organization_id != auth.organization_id:
         raise NotFoundError("Leave type not found")
+    if not lt.is_active:
+        raise ValidationError("Selected leave type is inactive")
+
+    dept_name = None
+    if emp.department_id:
+        dept = db.get(Department, emp.department_id)
+        if dept and dept.organization_id == auth.organization_id:
+            dept_name = dept.name
 
     req = LeaveRequest(
         organization_id=auth.organization_id,
@@ -218,10 +249,31 @@ def submit_leave_request(
         leave_type_id=lt.id,
         start_date=payload.start_date,
         end_date=payload.end_date,
-        reason=payload.reason.strip(),
+        reason=payload.reason,
         status="pending",
     )
     db.add(req)
+    db.flush()
+
+    record_audit_log(
+        db,
+        action="leave.created",
+        entity_type="leave_request",
+        entity_id=str(req.id),
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_email=auth.user.email,
+        reason=req.reason,
+        metadata={
+            "employee_id": str(emp.id),
+            "employee_code": emp.employee_code,
+            "leave_type_id": str(lt.id),
+            "leave_type_name": lt.name,
+            "start_date": req.start_date.isoformat(),
+            "end_date": req.end_date.isoformat(),
+            "status": req.status,
+        },
+    )
     db.commit()
     db.refresh(req)
 
@@ -231,6 +283,7 @@ def submit_leave_request(
         employee_id=req.employee_id,
         employee_name=f"{emp.first_name} {emp.last_name}",
         employee_code=emp.employee_code,
+        department_name=dept_name,
         leave_type_id=lt.id,
         leave_type_name=lt.name,
         start_date=req.start_date,

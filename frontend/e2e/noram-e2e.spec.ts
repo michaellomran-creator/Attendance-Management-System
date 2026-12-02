@@ -857,4 +857,68 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await expect(page.getByRole("alert").getByText("Start time and end time cannot be identical.")).toBeVisible();
     await page.getByRole("button", { name: "Cancel" }).click();
   });
+
+  test("H: Org Admin creates employee leave without linked employee profile, validates dates, and approves request", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+    await page.getByLabel("Email address").fill("admin@horizon.example.com");
+    await page.getByLabel("Password", { exact: true }).fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    await page.goto("/leave");
+    await expect(page.getByRole("heading", { name: "Leave Management" })).toBeVisible();
+    await expect(page.getByText(/No employee profile linked to your user account/i)).toHaveCount(0);
+
+    // Visible form labels and Employee selector populated only with Horizon employees
+    await expect(page.getByLabel(/Employee \*/i)).toBeVisible();
+    await expect(page.getByLabel(/Leave Type \*/i)).toBeVisible();
+    await expect(page.getByLabel(/Start Date \*/i)).toBeVisible();
+    await expect(page.getByLabel(/End Date \*/i)).toBeVisible();
+    await expect(page.getByLabel(/Reason \*/i)).toBeVisible();
+
+    await page.locator("#leave-employee-search").fill("HTL-001");
+    const employeeOptions = await page.locator("#leave-employee-select option").allTextContents();
+    expect(employeeOptions.some((text) => text.includes("Mekdes Tadesse (HTL-001)"))).toBeTruthy();
+
+    const targetOptionValue = await page
+      .locator("#leave-employee-select option", { hasText: "Mekdes Tadesse (HTL-001)" })
+      .getAttribute("value");
+    expect(targetOptionValue).toBeTruthy();
+    await page.locator("#leave-employee-select").selectOption(targetOptionValue!);
+
+    // Reject End Date earlier than Start Date
+    await page.locator("#leave-start-date").fill("2026-12-15");
+    await page.locator("#leave-end-date").fill("2026-12-10");
+    await page.locator("#leave-reason").fill("Family travel to Hawassa");
+    await page.getByRole("button", { name: "Submit Leave" }).click();
+    await expect(page.getByText("End Date cannot be earlier than Start Date.")).toBeVisible();
+
+    // Fix dates and submit valid pending leave record
+    await page.locator("#leave-start-date").fill("2026-12-10");
+    await page.locator("#leave-end-date").fill("2026-12-12");
+    await page.getByRole("button", { name: "Submit Leave" }).click();
+
+    await expect(page.getByText(/Submitted leave request for Mekdes Tadesse/i)).toBeVisible();
+    const leaveRow = page
+      .locator("table")
+      .locator("tr", { hasText: "Mekdes Tadesse" })
+      .filter({ hasText: "2026-12-10 – 2026-12-12" });
+    await expect(leaveRow).toBeVisible();
+    await expect(leaveRow.getByText("Pending")).toBeVisible();
+
+    // Approve via existing approval workflow and verify persistence on reload
+    await leaveRow.getByRole("button", { name: "Approve leave for Mekdes Tadesse" }).click();
+    await expect(page.getByText("Leave request approved.")).toBeVisible();
+    await expect(leaveRow.getByText("Approved")).toBeVisible();
+
+    await page.reload();
+    const reloadedRow = page
+      .locator("table")
+      .locator("tr", { hasText: "Mekdes Tadesse" })
+      .filter({ hasText: "2026-12-10 – 2026-12-12" });
+    await expect(reloadedRow.getByText("Approved")).toBeVisible();
+  });
 });

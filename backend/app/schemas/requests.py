@@ -24,10 +24,25 @@ class LeaveTypeOut(BaseModel):
 
 
 class LeaveRequestCreate(BaseModel):
+    employee_id: Optional[uuid.UUID] = None
     leave_type_id: uuid.UUID
     start_date: date
     end_date: date
     reason: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 3 or len(cleaned) > 1000:
+            raise ValueError("Reason must be between 3 and 1000 characters")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> "LeaveRequestCreate":
+        if self.end_date < self.start_date:
+            raise ValueError("End date cannot be earlier than start date")
+        return self
 
 
 class LeaveRequestReview(BaseModel):
