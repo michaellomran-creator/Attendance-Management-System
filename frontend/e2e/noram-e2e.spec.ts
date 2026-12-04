@@ -957,12 +957,13 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await page.getByLabel("Organization Terminal Token").fill(horizonTermToken);
     await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
 
-    const heading = page.getByTestId("portal-organization-heading");
+    const portalRegion = page.getByRole("region", { name: "Employee Attendance Portal" });
+    const heading = portalRegion.getByTestId("portal-organization-heading");
     await expect(heading).toHaveText("Grand Horizon Hotel");
     await expect(heading).not.toContainText("NORAM Digital Solutions");
 
     // Verify bolder Employee Attendance Terminal badge
-    const badge = page.getByTestId("portal-terminal-badge");
+    const badge = portalRegion.getByTestId("portal-terminal-badge");
     await expect(badge).toContainText("Employee Attendance Terminal");
     const badgeFontWeight = await badge.evaluate((el) =>
       Number(window.getComputedStyle(el).fontWeight)
@@ -970,10 +971,10 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     expect(badgeFontWeight).toBeGreaterThanOrEqual(600);
 
     // Verify live clock appears directly beneath timezone label and ticks cleanly
-    const tzLabel = page.getByTestId("portal-organization-timezone");
-    const liveClock = page.getByTestId("portal-live-clock");
-    const liveTime = page.getByTestId("portal-live-clock-time");
-    const liveDate = page.getByTestId("portal-live-clock-date");
+    const tzLabel = portalRegion.getByTestId("portal-organization-timezone");
+    const liveClock = portalRegion.getByTestId("portal-live-clock");
+    const liveTime = portalRegion.getByTestId("portal-live-clock-time");
+    const liveDate = portalRegion.getByTestId("portal-live-clock-date");
     await expect(tzLabel).toHaveText("Africa/Addis_Ababa");
     await expect(liveClock).toBeVisible();
     await expect(liveTime).toHaveText(/\d{1,2}:\d{2}:\d{2}/);
@@ -1006,9 +1007,9 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
       localStorage.setItem("noram_terminal_token", token);
     }, betaTermToken);
     await page.reload();
-    await expect(page.getByTestId("portal-organization-heading")).toHaveText("Beta Care Clinic");
-    await expect(page.getByTestId("portal-organization-timezone")).toHaveText("Africa/Addis_Ababa");
-    await expect(page.getByTestId("portal-live-clock-time")).toHaveText(/\d{1,2}:\d{2}:\d{2}/);
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText("Beta Care Clinic");
+    await expect(portalRegion.getByTestId("portal-organization-timezone")).toHaveText("Africa/Addis_Ababa");
+    await expect(portalRegion.getByTestId("portal-live-clock-time")).toHaveText(/\d{1,2}:\d{2}:\d{2}/);
 
     // Blank organization_name fallback -> safe neutral heading "Employee Attendance Terminal"
     await page.route("**/api/v1/attendance/portal/context*", async (route) => {
@@ -1020,7 +1021,7 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
       });
     });
     await page.reload();
-    await expect(page.getByTestId("portal-organization-heading")).toHaveText(
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
       "Employee Attendance Terminal"
     );
     await page.unroute("**/api/v1/attendance/portal/context*");
@@ -1030,9 +1031,246 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
       localStorage.setItem("noram_terminal_token", "ntk_invalid_terminal_token");
     });
     await page.reload();
-    await expect(page.getByTestId("portal-organization-heading")).toHaveText(
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
       "Authorized Workstation Attendance"
     );
     await expect(page.getByText("Beta Care Clinic")).toHaveCount(0);
+  });
+
+  test("J: Employee Portal (/ and /terminal) and Admin Sign-In reset cleanly only on success, preserve failed values, and stay clean across panel switches, Back navigation, and Sign Out", async ({
+    page,
+    request,
+  }) => {
+    const horizonLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@horizon.example.com", password: "HorizonAdmin!2026" },
+    });
+    expect(horizonLogin.status()).toBe(200);
+    const horizonJwt = (await horizonLogin.json()).access_token as string;
+
+    const termRes = await request.post(`${API_BASE}/terminals`, {
+      headers: { Authorization: `Bearer ${horizonJwt}` },
+      data: { name: "Reset Verification Desk", device_identifier: "RESET-DESK-1" },
+    });
+    expect(termRes.status()).toBe(201);
+    const termToken = (await termRes.json()).terminal_token as string;
+
+    const empRes = await request.post(`${API_BASE}/employees`, {
+      headers: { Authorization: `Bearer ${horizonJwt}` },
+      data: {
+        employee_code: "RST-001",
+        first_name: "Selam",
+        last_name: "Bekele",
+        phone_number: "+251911009988",
+        employment_start_date: "2026-01-01",
+        password: "ResetPass!2026",
+        pin: "7391",
+      },
+    });
+    expect(empRes.status()).toBe(201);
+    const empId = (await empRes.json()).id as string;
+
+    const shiftsRes = await request.get(`${API_BASE}/shifts`, {
+      headers: { Authorization: `Bearer ${horizonJwt}` },
+    });
+    expect(shiftsRes.status()).toBe(200);
+    const shifts = (await shiftsRes.json()) as { id: string; name: string }[];
+    const targetShift = shifts.find((s) => s.name === "Morning Shift") ?? shifts[0];
+    expect(targetShift).toBeTruthy();
+
+    const assignRes = await request.post(`${API_BASE}/shifts/assignments`, {
+      headers: { Authorization: `Bearer ${horizonJwt}` },
+      data: {
+        shift_id: targetShift.id,
+        employee_id: empId,
+        effective_from: "2026-01-01",
+      },
+    });
+    expect(assignRes.status()).toBe(201);
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    const portalRegion = page.getByRole("region", { name: "Employee Attendance Portal" });
+    // Authorize terminal cleanly via UI
+    await page.getByLabel("Organization Terminal Token").fill(termToken);
+    await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
+      "Grand Horizon Hotel"
+    );
+
+    const shiftSelect = page.getByLabel("1. Assigned Shift");
+    const empInput = page.getByLabel("2. Employee ID");
+    const empPassInput = page.getByLabel("3. Password");
+    const checkInBtn = page.getByRole("button", { name: "Check In" });
+    const checkOutBtn = page.getByRole("button", { name: "Check Out" });
+
+    // 1. Failed Check-In on /: preserve fields while processing AND after backend error
+    await shiftSelect.selectOption(targetShift.id);
+    await empInput.fill("RST-001");
+    await empPassInput.fill("WrongPass!999");
+
+    let releaseCheckIn!: () => void;
+    const checkInGate = new Promise<void>((resolve) => {
+      releaseCheckIn = resolve;
+    });
+    await page.route(
+      "**/api/v1/attendance/portal/check-in",
+      async (route) => {
+        await checkInGate;
+        await route.continue();
+      },
+      { times: 1 }
+    );
+    await checkInBtn.click();
+    await expect(page.getByRole("button", { name: "Recording..." })).toBeDisabled();
+    await expect(shiftSelect).toHaveValue(targetShift.id);
+    await expect(empInput).toHaveValue("RST-001");
+    await expect(empPassInput).toHaveValue("WrongPass!999");
+    releaseCheckIn();
+
+    await expect(page.getByText(/invalid.*password|invalid.*credentials/i)).toBeVisible();
+    await expect(shiftSelect).toHaveValue(targetShift.id);
+    await expect(empInput).toHaveValue("RST-001");
+    await expect(empPassInput).toHaveValue("WrongPass!999");
+
+    // 2. Successful Check-In on /: clear Shift, Employee ID, and Password; keep notification & terminal auth
+    await empPassInput.fill("ResetPass!2026");
+    await page.getByRole("button", { name: "Show password" }).click();
+    await expect(empPassInput).toHaveAttribute("type", "text");
+    await checkInBtn.click();
+    await expect(page.getByText("Check-in recorded for Selam Bekele")).toBeVisible();
+    await expect(shiftSelect).toHaveValue("");
+    await expect(empInput).toHaveValue("");
+    await expect(empPassInput).toHaveValue("");
+    await expect(empPassInput).toHaveAttribute("type", "password");
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
+      "Grand Horizon Hotel"
+    );
+
+    // 3. Failed Check-Out preserves fields, then Successful Check-Out clears all fields
+    await shiftSelect.selectOption(targetShift.id);
+    await empInput.fill("RST-001");
+    await empPassInput.fill("WrongOut!999");
+    await checkOutBtn.click();
+    await expect(page.getByText(/invalid.*password|invalid.*credentials/i)).toBeVisible();
+    await expect(shiftSelect).toHaveValue(targetShift.id);
+    await expect(empInput).toHaveValue("RST-001");
+    await expect(empPassInput).toHaveValue("WrongOut!999");
+
+    await empPassInput.fill("ResetPass!2026");
+    await checkOutBtn.click();
+    await expect(page.getByText("Check-out recorded for Selam Bekele")).toBeVisible();
+    await expect(shiftSelect).toHaveValue("");
+    await expect(empInput).toHaveValue("");
+    await expect(empPassInput).toHaveValue("");
+
+    // 4. Kiosk /terminal: failed submission preserves Employee ID & PIN; successful Check-In & Check-Out clear them
+    await page.goto("/terminal");
+    const kioskId = page.getByLabel("Employee ID");
+    const kioskPin = page.getByLabel("Attendance PIN");
+    await expect(page.getByText("Grand Horizon Hotel")).toBeVisible();
+
+    await kioskId.fill("RST-001");
+    await kioskPin.fill("0000");
+    await page.getByRole("button", { name: "Check In" }).click();
+    await expect(page.getByText(/invalid.*pin|invalid.*credentials/i)).toBeVisible();
+    await expect(kioskId).toHaveValue("RST-001");
+    await expect(kioskPin).toHaveValue("0000");
+
+    await kioskPin.fill("7391");
+    await page.getByRole("button", { name: "Check In" }).click();
+    await expect(page.getByText("Check-in recorded for Selam Bekele")).toBeVisible();
+    await expect(kioskId).toHaveValue("");
+    await expect(kioskPin).toHaveValue("");
+
+    await kioskId.fill("RST-001");
+    await kioskPin.fill("9999");
+    await page.getByRole("button", { name: "Check Out" }).click();
+    await expect(page.getByText(/invalid.*pin|invalid.*credentials/i)).toBeVisible();
+    await expect(kioskId).toHaveValue("RST-001");
+    await expect(kioskPin).toHaveValue("9999");
+
+    await kioskPin.fill("7391");
+    await page.getByRole("button", { name: "Check Out" }).click();
+    await expect(page.getByText("Check-out recorded for Selam Bekele")).toBeVisible();
+    await expect(kioskId).toHaveValue("");
+    await expect(kioskPin).toHaveValue("");
+
+    // 5. Admin Sign-In (/): failed preserves fields; in-flight preserves; success clears across Back, panel switch, & Sign Out
+    await page.goto("/");
+    const adminEmail = page.getByLabel("Email address");
+    const adminPass = page.getByLabel("Password", { exact: true });
+    const signInBtn = page.getByRole("button", { name: "Sign In", exact: true });
+
+    await adminEmail.fill("admin@horizon.example.com");
+    await adminPass.fill("WrongAdminPass!1");
+    await signInBtn.click();
+    await expect(page.getByText(/invalid/i)).toBeVisible();
+    await expect(adminEmail).toHaveValue("admin@horizon.example.com");
+    await expect(adminPass).toHaveValue("WrongAdminPass!1");
+
+    await adminPass.fill("HorizonAdmin!2026");
+    let releaseLogin!: () => void;
+    const loginGate = new Promise<void>((resolve) => {
+      releaseLogin = resolve;
+    });
+    await page.route(
+      "**/api/v1/auth/login",
+      async (route) => {
+        await loginGate;
+        await route.continue();
+      },
+      { times: 1 }
+    );
+    await signInBtn.click();
+    await expect(page.getByRole("button", { name: "Signing in..." })).toBeDisabled();
+    await expect(adminEmail).toHaveValue("admin@horizon.example.com");
+    await expect(adminPass).toHaveValue("HorizonAdmin!2026");
+    releaseLogin();
+
+    await expect(page).toHaveURL(/\/dashboard/);
+    await expect(
+      page.getByRole("heading", { name: "Workforce Attendance Overview" })
+    ).toBeVisible();
+
+    // Browser Back to /: form must be clean, and switching panels keeps both panels clean + terminal authorized
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByLabel("Email address")).toHaveValue("");
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+
+    await page.getByRole("button", { name: "Employee Portal", exact: true }).click();
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
+      "Grand Horizon Hotel"
+    );
+    await expect(page.getByLabel("1. Assigned Shift")).toHaveValue("");
+    await expect(page.getByLabel("2. Employee ID")).toHaveValue("");
+    await expect(page.getByLabel("3. Password")).toHaveValue("");
+
+    await page.getByRole("button", { name: "Admin Sign-In", exact: true }).click();
+    await expect(page.getByLabel("Email address")).toHaveValue("");
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+
+    // Return to dashboard (session persisted), then Sign Out -> back to / with clean fields and preserved terminal auth
+    await page.goto("/dashboard");
+    await expect(
+      page.getByRole("heading", { name: "Workforce Attendance Overview" })
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Sign Out" }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByLabel("Email address")).toHaveValue("");
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
+      "Grand Horizon Hotel"
+    );
+    await expect(page.getByLabel("1. Assigned Shift")).toHaveValue("");
+    await expect(page.getByLabel("2. Employee ID")).toHaveValue("");
+    await expect(page.getByLabel("3. Password")).toHaveValue("");
+
+    // Back navigation after logout stays on clean /
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByLabel("Email address")).toHaveValue("");
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
   });
 });

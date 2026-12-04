@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -48,12 +48,27 @@ export default function AttendanceTerminalPage() {
   const [result, setResult] = useState<PunchResult | null>(null);
   const [punchError, setPunchError] = useState<string | null>(null);
   const [now, setNow] = useState<Date | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearResetTimer = useCallback(() => {
+    if (resetTimerRef.current) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+  }, []);
 
   // Live clock tick
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      clearResetTimer();
+    };
+  }, [clearResetTimer]);
 
   const loadTerminalInfo = useCallback(async (token: string) => {
     setSetupError(null);
@@ -119,13 +134,29 @@ export default function AttendanceTerminalPage() {
   const clearInputs = useCallback(() => {
     setEmployeeCode("");
     setPin("");
+    formRef.current?.reset();
   }, []);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        clearInputs();
+        setResult(null);
+        setPunchError(null);
+      }
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [clearInputs]);
 
   const handlePunch = async (action: "check-in" | "check-out") => {
     if (!terminalToken || !employeeCode.trim() || !pin.trim()) {
       setPunchError("Please enter both Employee ID and PIN.");
       return;
     }
+    clearResetTimer();
     setSubmitting(true);
     setPunchError(null);
     setResult(null);
@@ -141,11 +172,10 @@ export default function AttendanceTerminalPage() {
       setResult(res);
       clearInputs();
       const delay = (terminalInfo?.reset_delay_seconds || 4) * 1000;
-      setTimeout(() => {
+      resetTimerRef.current = setTimeout(() => {
         setResult(null);
       }, delay);
     } catch (err) {
-      clearInputs();
       setPunchError(
         err instanceof ApiError
           ? err.message
@@ -181,6 +211,7 @@ export default function AttendanceTerminalPage() {
           )}
 
           <form
+            autoComplete="off"
             onSubmit={(e) => {
               e.preventDefault();
               loadTerminalInfo(tokenInput.trim());
@@ -193,6 +224,7 @@ export default function AttendanceTerminalPage() {
               </label>
               <input
                 type="password"
+                autoComplete="off"
                 required
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
@@ -249,9 +281,14 @@ export default function AttendanceTerminalPage() {
         </div>
         <button
           onClick={() => {
+            clearResetTimer();
             localStorage.removeItem("noram_terminal_token");
             setTerminalInfo(null);
             setTerminalToken("");
+            setTokenInput("");
+            setResult(null);
+            setPunchError(null);
+            clearInputs();
           }}
           title="Disconnect terminal"
           className="p-2 rounded text-[#B8D0D0] hover:text-white hover:bg-[#165254]"
@@ -310,12 +347,21 @@ export default function AttendanceTerminalPage() {
         )}
 
         {/* Inputs */}
-        <div className="space-y-4">
+        <form
+          ref={formRef}
+          autoComplete="off"
+          onSubmit={(e) => e.preventDefault()}
+          className="space-y-4"
+        >
           <div>
-            <label className="block text-sm font-semibold text-[#0F3D3E] mb-1.5">
+            <label
+              htmlFor="kiosk-employee-id"
+              className="block text-sm font-semibold text-[#0F3D3E] mb-1.5"
+            >
               Employee ID
             </label>
             <input
+              id="kiosk-employee-id"
               type="text"
               autoComplete="off"
               value={employeeCode}
@@ -326,12 +372,16 @@ export default function AttendanceTerminalPage() {
           </div>
 
           <div>
-            <label className="block text-sm font-semibold text-[#0F3D3E] mb-1.5">
+            <label
+              htmlFor="kiosk-pin"
+              className="block text-sm font-semibold text-[#0F3D3E] mb-1.5"
+            >
               Attendance PIN
             </label>
             <div className="relative">
               <KeyRound className="w-5 h-5 text-[#546A6B] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
+                id="kiosk-pin"
                 type="password"
                 inputMode="numeric"
                 autoComplete="off"
@@ -364,7 +414,7 @@ export default function AttendanceTerminalPage() {
               <span>Check Out</span>
             </button>
           </div>
-        </div>
+        </form>
       </main>
 
       <footer className="text-center text-xs text-[#B8D0D0]">

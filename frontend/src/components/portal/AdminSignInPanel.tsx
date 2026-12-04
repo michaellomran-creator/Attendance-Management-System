@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Lock, Mail, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
-import { ApiError } from "@/lib/api";
+import { AUTH_CLEARED_EVENT, ApiError } from "@/lib/api";
 
 interface AdminSignInPanelProps {
   isExpanded: boolean;
@@ -24,23 +24,42 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const wasCompressedRef = useRef(isCompressed);
+
+  const resetForm = useCallback(() => {
+    setEmail("");
+    setPassword("");
+    setError(null);
+    setSubmitting(false);
+    formRef.current?.reset();
+  }, []);
+
   useEffect(() => {
-    const clearForm = () => {
-      setEmail("");
-      setPassword("");
-      setError(null);
-      setSubmitting(false);
-    };
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
-        clearForm();
+        resetForm();
       }
     };
+    const handleAuthCleared = () => {
+      resetForm();
+    };
     window.addEventListener("pageshow", handlePageShow);
+    window.addEventListener(AUTH_CLEARED_EVENT, handleAuthCleared);
     return () => {
       window.removeEventListener("pageshow", handlePageShow);
+      window.removeEventListener(AUTH_CLEARED_EVENT, handleAuthCleared);
     };
-  }, []);
+  }, [resetForm]);
+
+  useEffect(() => {
+    if (!wasCompressedRef.current && isCompressed) {
+      Promise.resolve().then(() => {
+        resetForm();
+      });
+    }
+    wasCompressedRef.current = isCompressed;
+  }, [isCompressed, resetForm]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,9 +68,7 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
     setSubmitting(true);
     try {
       const profile = await login(email, password);
-      setEmail("");
-      setPassword("");
-      setError(null);
+      resetForm();
       if (profile.is_platform_admin) {
         router.push("/platform");
       } else {
@@ -133,7 +150,7 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form ref={formRef} autoComplete="off" onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label
                 htmlFor="admin-email-input"
@@ -147,7 +164,7 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
                   id="admin-email-input"
                   type="email"
                   required
-                  autoComplete="email"
+                  autoComplete="off"
                   value={email}
                   onFocus={onActivate}
                   onChange={(e) => setEmail(e.target.value)}
@@ -170,7 +187,7 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
                   id="admin-password-input"
                   type="password"
                   required
-                  autoComplete="current-password"
+                  autoComplete="off"
                   value={password}
                   onFocus={onActivate}
                   onChange={(e) => setPassword(e.target.value)}

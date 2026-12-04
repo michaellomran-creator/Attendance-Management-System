@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
@@ -16,7 +16,7 @@ import {
   Unplug,
   UserCheck,
 } from "lucide-react";
-import { ApiError, apiFetch } from "@/lib/api";
+import { AUTH_CLEARED_EVENT, ApiError, apiFetch } from "@/lib/api";
 import { resolvePortalOrganizationHeading } from "@/lib/timezone";
 import PortalLiveClock from "./PortalLiveClock";
 
@@ -104,7 +104,17 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
   const [feedback, setFeedback] = useState<PunchResponse | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const formRef = useRef<HTMLFormElement | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasCompressedRef = useRef(isCompressed);
+
+  const resetAttendanceForm = useCallback(() => {
+    setShiftId("");
+    setEmployeeCode("");
+    setPassword("");
+    setShowPassword(false);
+    formRef.current?.reset();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -141,10 +151,10 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
         }
         if (!cancelled) {
           setTerminalToken(candidate);
-          setTokenInput(candidate);
+          setTokenInput("");
           setPortalContext(data);
           setTerminalError(null);
-          setShiftId("");
+          resetAttendanceForm();
         }
       } catch (err) {
         if (typeof window !== "undefined" && !trimmedUrlToken) {
@@ -169,7 +179,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
     return () => {
       cancelled = true;
     };
-  }, [trimmedSlug, trimmedUrlToken]);
+  }, [trimmedSlug, trimmedUrlToken, resetAttendanceForm]);
 
   useEffect(() => {
     return () => {
@@ -178,6 +188,38 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
       }
     };
   }, []);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        resetAttendanceForm();
+        setFeedback(null);
+        setSubmitError(null);
+      }
+    };
+    const handleAuthCleared = () => {
+      resetAttendanceForm();
+      setFeedback(null);
+      setSubmitError(null);
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    window.addEventListener(AUTH_CLEARED_EVENT, handleAuthCleared);
+    return () => {
+      window.removeEventListener("pageshow", handlePageShow);
+      window.removeEventListener(AUTH_CLEARED_EVENT, handleAuthCleared);
+    };
+  }, [resetAttendanceForm]);
+
+  useEffect(() => {
+    if (!wasCompressedRef.current && isCompressed) {
+      Promise.resolve().then(() => {
+        resetAttendanceForm();
+        setFeedback(null);
+        setSubmitError(null);
+      });
+    }
+    wasCompressedRef.current = isCompressed;
+  }, [isCompressed, resetAttendanceForm]);
 
   const handleAuthorizeTerminal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -198,8 +240,9 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
       );
       localStorage.setItem(TERMINAL_STORAGE_KEY, candidate);
       setTerminalToken(candidate);
+      setTokenInput("");
       setPortalContext(data);
-      setShiftId("");
+      resetAttendanceForm();
     } catch (err) {
       setTerminalToken("");
       setPortalContext(null);
@@ -221,9 +264,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
     setTerminalError(null);
     setFeedback(null);
     setSubmitError(null);
-    setShiftId("");
-    setEmployeeCode("");
-    setPassword("");
+    resetAttendanceForm();
   };
 
   const handlePunch = async (action: "check_in" | "check_out") => {
@@ -266,11 +307,8 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
       });
 
       setFeedback(response);
-      // Automatically reset form fields for the next employee
-      setShiftId("");
-      setEmployeeCode("");
-      setPassword("");
-      setShowPassword(false);
+      // Automatically reset form fields for the next employee only after confirmed backend success
+      resetAttendanceForm();
 
       resetTimerRef.current = setTimeout(() => {
         setFeedback(null);
@@ -406,6 +444,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
                 <input
                   id="terminal-token-input"
                   type="password"
+                  autoComplete="off"
                   required
                   value={tokenInput}
                   onFocus={onActivate}
@@ -500,117 +539,124 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
               )}
             </AnimatePresence>
 
-            {/* 1. Select assigned shift */}
-            <div>
-              <label
-                htmlFor="portal-shift-select"
-                className="block text-xs font-medium text-[#D5E9E8] mb-1.5"
-              >
-                1. Assigned Shift
-              </label>
-              <select
-                id="portal-shift-select"
-                value={shiftId}
-                onFocus={onActivate}
-                onChange={(e) => {
-                  setShiftId(e.target.value);
-                  setSubmitError(null);
-                }}
-                className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[#124542] border border-[#276B67] text-white focus:outline-none focus:border-[#FFD400]"
-              >
-                <option value="">
-                  {portalContext.shifts.length === 0
-                    ? "No active shifts configured"
-                    : "Select your shift..."}
-                </option>
-                {portalContext.shifts.map((shift) => (
-                  <option key={shift.id} value={shift.id}>
-                    {shift.name} ({shift.start_time} - {shift.end_time}
-                    {shift.crosses_midnight ? " +1d" : ""})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* 2. Enter Employee ID */}
-            <div>
-              <label
-                htmlFor="portal-employee-id"
-                className="block text-xs font-medium text-[#D5E9E8] mb-1.5"
-              >
-                2. Employee ID
-              </label>
-              <input
-                id="portal-employee-id"
-                type="text"
-                autoComplete="username"
-                value={employeeCode}
-                onFocus={onActivate}
-                onChange={(e) => {
-                  setEmployeeCode(e.target.value);
-                  setSubmitError(null);
-                }}
-                placeholder="e.g. EMP-101"
-                className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[#124542] border border-[#276B67] text-white placeholder-[#7DA8A5] focus:outline-none focus:border-[#FFD400]"
-              />
-            </div>
-
-            {/* 3. Enter Password */}
-            <div>
-              <label
-                htmlFor="portal-employee-password"
-                className="block text-xs font-medium text-[#D5E9E8] mb-1.5"
-              >
-                3. Password
-              </label>
-              <div className="relative">
-                <KeyRound className="w-4 h-4 text-[#8AB7B4] absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  id="portal-employee-password"
-                  type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
-                  value={password}
+            <form
+              ref={formRef}
+              autoComplete="off"
+              onSubmit={(e) => e.preventDefault()}
+              className="space-y-4"
+            >
+              {/* 1. Select assigned shift */}
+              <div>
+                <label
+                  htmlFor="portal-shift-select"
+                  className="block text-xs font-medium text-[#D5E9E8] mb-1.5"
+                >
+                  1. Assigned Shift
+                </label>
+                <select
+                  id="portal-shift-select"
+                  value={shiftId}
                   onFocus={onActivate}
                   onChange={(e) => {
-                    setPassword(e.target.value);
+                    setShiftId(e.target.value);
                     setSubmitError(null);
                   }}
-                  placeholder="Enter your attendance password"
-                  className="w-full pl-9 pr-10 py-2.5 text-sm rounded-lg bg-[#124542] border border-[#276B67] text-white placeholder-[#7DA8A5] focus:outline-none focus:border-[#FFD400]"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[#124542] border border-[#276B67] text-white focus:outline-none focus:border-[#FFD400]"
+                >
+                  <option value="">
+                    {portalContext.shifts.length === 0
+                      ? "No active shifts configured"
+                      : "Select your shift..."}
+                  </option>
+                  {portalContext.shifts.map((shift) => (
+                    <option key={shift.id} value={shift.id}>
+                      {shift.name} ({shift.start_time} - {shift.end_time}
+                      {shift.crosses_midnight ? " +1d" : ""})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* 2. Enter Employee ID */}
+              <div>
+                <label
+                  htmlFor="portal-employee-id"
+                  className="block text-xs font-medium text-[#D5E9E8] mb-1.5"
+                >
+                  2. Employee ID
+                </label>
+                <input
+                  id="portal-employee-id"
+                  type="text"
+                  autoComplete="off"
+                  value={employeeCode}
+                  onFocus={onActivate}
+                  onChange={(e) => {
+                    setEmployeeCode(e.target.value);
+                    setSubmitError(null);
+                  }}
+                  placeholder="e.g. EMP-101"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[#124542] border border-[#276B67] text-white placeholder-[#7DA8A5] focus:outline-none focus:border-[#FFD400]"
                 />
+              </div>
+
+              {/* 3. Enter Password */}
+              <div>
+                <label
+                  htmlFor="portal-employee-password"
+                  className="block text-xs font-medium text-[#D5E9E8] mb-1.5"
+                >
+                  3. Password
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-[#8AB7B4] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="portal-employee-password"
+                    type={showPassword ? "text" : "password"}
+                    autoComplete="off"
+                    value={password}
+                    onFocus={onActivate}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setSubmitError(null);
+                    }}
+                    placeholder="Enter your attendance password"
+                    className="w-full pl-9 pr-10 py-2.5 text-sm rounded-lg bg-[#124542] border border-[#276B67] text-white placeholder-[#7DA8A5] focus:outline-none focus:border-[#FFD400]"
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9FC5C3] hover:text-white"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {/* 4. Choose Check In or Check Out */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <button
                   type="button"
-                  aria-label={showPassword ? "Hide password" : "Show password"}
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9FC5C3] hover:text-white"
+                  disabled={submittingAction !== null || portalContext.shifts.length === 0}
+                  onClick={() => handlePunch("check_in")}
+                  className="inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-[#FFD400] text-[#0E3A38] font-semibold text-sm hover:bg-[#E6BF00] disabled:opacity-60 transition-colors cursor-pointer"
                 >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  <LogIn className="w-4 h-4" />
+                  <span>{submittingAction === "check_in" ? "Recording..." : "Check In"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submittingAction !== null || portalContext.shifts.length === 0}
+                  onClick={() => handlePunch("check_out")}
+                  className="inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-[#165250] text-white font-semibold text-sm border border-[#2D7A76] hover:bg-[#1C6461] disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4 text-[#FFD400]" />
+                  <span>{submittingAction === "check_out" ? "Recording..." : "Check Out"}</span>
                 </button>
               </div>
-            </div>
-
-            {/* 4. Choose Check In or Check Out */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-              <button
-                type="button"
-                disabled={submittingAction !== null || portalContext.shifts.length === 0}
-                onClick={() => handlePunch("check_in")}
-                className="inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-[#FFD400] text-[#0E3A38] font-semibold text-sm hover:bg-[#E6BF00] disabled:opacity-60 transition-colors cursor-pointer"
-              >
-                <LogIn className="w-4 h-4" />
-                <span>{submittingAction === "check_in" ? "Recording..." : "Check In"}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={submittingAction !== null || portalContext.shifts.length === 0}
-                onClick={() => handlePunch("check_out")}
-                className="inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-[#165250] text-white font-semibold text-sm border border-[#2D7A76] hover:bg-[#1C6461] disabled:opacity-60 transition-colors cursor-pointer"
-              >
-                <LogOut className="w-4 h-4 text-[#FFD400]" />
-                <span>{submittingAction === "check_out" ? "Recording..." : "Check Out"}</span>
-              </button>
-            </div>
+            </form>
           </div>
         )}
       </div>
