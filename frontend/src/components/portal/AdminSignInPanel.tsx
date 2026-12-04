@@ -25,7 +25,7 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
   const [submitting, setSubmitting] = useState(false);
 
   const formRef = useRef<HTMLFormElement | null>(null);
-  const wasCompressedRef = useRef(isCompressed);
+  const wasExpandedRef = useRef(isExpanded);
 
   const resetForm = useCallback(() => {
     setEmail("");
@@ -36,6 +36,7 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
   }, []);
 
   useEffect(() => {
+    formRef.current?.reset();
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
         resetForm();
@@ -53,13 +54,13 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
   }, [resetForm]);
 
   useEffect(() => {
-    if (!wasCompressedRef.current && isCompressed) {
+    if (wasExpandedRef.current && !isExpanded) {
       Promise.resolve().then(() => {
         resetForm();
       });
     }
-    wasCompressedRef.current = isCompressed;
-  }, [isCompressed, resetForm]);
+    wasExpandedRef.current = isExpanded;
+  }, [isExpanded, resetForm]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -162,9 +163,14 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
                 <Mail className="w-4 h-4 text-[#546A6B] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   id="admin-email-input"
+                  name="admin_signin_identifier"
                   type="email"
                   required
-                  autoComplete="off"
+                  autoComplete="one-time-code"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={email}
                   onFocus={onActivate}
                   onChange={(e) => setEmail(e.target.value)}
@@ -185,9 +191,14 @@ export const AdminSignInPanel = React.memo(function AdminSignInPanel({
                 <Lock className="w-4 h-4 text-[#546A6B] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   id="admin-password-input"
+                  name="admin_signin_secret"
                   type="password"
                   required
-                  autoComplete="off"
+                  autoComplete="new-password"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={password}
                   onFocus={onActivate}
                   onChange={(e) => setPassword(e.target.value)}

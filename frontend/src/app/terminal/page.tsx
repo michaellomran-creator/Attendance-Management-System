@@ -138,6 +138,7 @@ export default function AttendanceTerminalPage() {
   }, []);
 
   useEffect(() => {
+    formRef.current?.reset();
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
         clearInputs();
@@ -223,8 +224,13 @@ export default function AttendanceTerminalPage() {
                 Terminal Authentication Token
               </label>
               <input
+                name="terminal_registration_token"
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
+                data-1p-ignore="true"
+                data-lpignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 required
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
@@ -362,8 +368,13 @@ export default function AttendanceTerminalPage() {
             </label>
             <input
               id="kiosk-employee-id"
+              name="kiosk_employee_code"
               type="text"
-              autoComplete="off"
+              autoComplete="one-time-code"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={employeeCode}
               onChange={(e) => setEmployeeCode(e.target.value)}
               placeholder="e.g. HTL-001"
@@ -382,9 +393,14 @@ export default function AttendanceTerminalPage() {
               <KeyRound className="w-5 h-5 text-[#546A6B] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 id="kiosk-pin"
+                name="kiosk_attendance_pin"
                 type="password"
                 inputMode="numeric"
-                autoComplete="off"
+                autoComplete="new-password"
+                data-1p-ignore="true"
+                data-lpignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}
                 placeholder="••••"

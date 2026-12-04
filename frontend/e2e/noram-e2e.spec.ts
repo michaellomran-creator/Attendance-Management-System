@@ -1273,4 +1273,155 @@ test.describe.serial("NORAM Attendance End-to-End Suite", () => {
     await expect(page.getByLabel("Email address")).toHaveValue("");
     await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
   });
+
+  test("K: Credential autofill protection, cross-panel isolation across desktop/mobile, reload hygiene, and shared-storage safety", async ({
+    page,
+    request,
+  }) => {
+    const horizonLogin = await request.post(`${API_BASE}/auth/login`, {
+      data: { email: "admin@horizon.example.com", password: "HorizonAdmin!2026" },
+    });
+    expect(horizonLogin.status()).toBe(200);
+    const horizonJwt = (await horizonLogin.json()).access_token as string;
+    const termRes = await request.post(`${API_BASE}/terminals`, {
+      headers: { Authorization: `Bearer ${horizonJwt}` },
+      data: { name: "Isolation Check Desk", device_identifier: "ISOLATION-DESK-1" },
+    });
+    expect(termRes.status()).toBe(201);
+    const termToken = (await termRes.json()).terminal_token as string;
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    // Authorize terminal via UI, return to 50/50 View, and assert all fields initialize empty
+    await page.getByLabel("Organization Terminal Token").fill(termToken);
+    await page.getByRole("button", { name: "Authorize Attendance Terminal" }).click();
+
+    const portalRegion = page.getByRole("region", { name: "Employee Attendance Portal" });
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
+      "Grand Horizon Hotel"
+    );
+    await page.getByRole("button", { name: "50/50 View" }).click();
+
+    const empId = page.locator("#portal-employee-id");
+    const empPass = page.locator("#portal-employee-password");
+    const adminEmail = page.locator("#admin-email-input");
+    const adminPass = page.locator("#admin-password-input");
+
+    await expect(empId).toHaveValue("");
+    await expect(empPass).toHaveValue("");
+    await expect(empPass).toHaveAttribute("type", "password");
+    await expect(adminEmail).toHaveValue("");
+    await expect(adminPass).toHaveValue("");
+    await expect(adminPass).toHaveAttribute("type", "password");
+
+    // Verify browser autofill & third-party password-manager suppression attributes on shared-computer inputs
+    for (const [locator, expectedAc] of [
+      [empId, "one-time-code"],
+      [empPass, "new-password"],
+      [adminEmail, "one-time-code"],
+      [adminPass, "new-password"],
+    ] as const) {
+      await expect(locator).toHaveAttribute("autocomplete", expectedAc);
+      await expect(locator).toHaveAttribute("data-1p-ignore", "true");
+      await expect(locator).toHaveAttribute("data-lpignore", "true");
+      await expect(locator).toHaveAttribute("data-bwignore", "true");
+      await expect(locator).toHaveAttribute("data-form-type", "other");
+    }
+
+    // Check /terminal autofill suppression attributes & empty initial state as well
+    await page.goto("/terminal");
+    const kioskId = page.locator("#kiosk-employee-id");
+    const kioskPin = page.locator("#kiosk-pin");
+    await expect(kioskId).toHaveValue("");
+    await expect(kioskPin).toHaveValue("");
+    await expect(kioskId).toHaveAttribute("autocomplete", "one-time-code");
+    await expect(kioskPin).toHaveAttribute("autocomplete", "new-password");
+    await expect(kioskPin).toHaveAttribute("data-1p-ignore", "true");
+
+    // Back on /: failed Admin Sign-In must not leak credentials to Employee Portal or persist across switch/reload
+    await page.goto("/");
+    await adminEmail.fill("admin@horizon.example.com");
+    await adminPass.fill("WrongAdmin!999");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page.getByText(/invalid/i)).toBeVisible();
+
+    // Switching to Employee Portal clears stale admin attempt and reveals zero admin data in employee fields
+    await page.getByRole("button", { name: "Employee Portal", exact: true }).click();
+    await expect(empId).toHaveValue("");
+    await expect(empPass).toHaveValue("");
+    await expect(empPass).toHaveAttribute("type", "password");
+
+    // Switching back to Admin Sign-In finds empty inputs (previous failed attempt cleared on switch)
+    await page.getByRole("button", { name: "Admin Sign-In", exact: true }).click();
+    await expect(adminEmail).toHaveValue("");
+    await expect(adminPass).toHaveValue("");
+
+    // Failed Employee attendance attempt -> switch on mobile viewport (390x844) -> Admin Sign-In stays clean
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "Employee", exact: true }).click();
+    await empId.fill("RST-001");
+    await empPass.fill("BadEmp!123");
+    await page.getByLabel("1. Assigned Shift").selectOption({ index: 1 });
+    await page.getByRole("button", { name: "Check In" }).click();
+    await expect(page.getByText(/invalid.*password|invalid.*credentials/i)).toBeVisible();
+
+    await page.getByRole("button", { name: "Admin", exact: true }).click();
+    await expect(adminEmail).toHaveValue("");
+    await expect(adminPass).toHaveValue("");
+    await page.getByRole("button", { name: "Employee", exact: true }).click();
+    await expect(empId).toHaveValue("");
+    await expect(empPass).toHaveValue("");
+
+    // Page reload never restores credentials and storage/cookies never contain raw email or passwords
+    await page.reload();
+    await expect(empId).toHaveValue("");
+    await expect(empPass).toHaveValue("");
+    await expect(adminEmail).toHaveValue("");
+    await expect(adminPass).toHaveValue("");
+
+    const leakedInStorage = await page.evaluate(() => {
+      const dump =
+        JSON.stringify(window.localStorage) +
+        JSON.stringify(window.sessionStorage) +
+        document.cookie;
+      return {
+        hasAdminEmail: dump.includes("admin@horizon.example.com"),
+        hasAdminPass: dump.includes("HorizonAdmin!2026"),
+        hasEmpPass: dump.includes("ResetPass!2026"),
+        hasEmpId: dump.includes("RST-001"),
+      };
+    });
+    expect(leakedInStorage).toEqual({
+      hasAdminEmail: false,
+      hasAdminPass: false,
+      hasEmpPass: false,
+      hasEmpId: false,
+    });
+
+    // Successful Admin Sign-In -> navigate back to /: Employee Portal & Admin Sign-In still open empty
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await adminEmail.fill("admin@horizon.example.com");
+    await adminPass.fill("HorizonAdmin!2026");
+    await page.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    await page.goto("/");
+    await expect(portalRegion.getByTestId("portal-organization-heading")).toHaveText(
+      "Grand Horizon Hotel"
+    );
+    await expect(empId).toHaveValue("");
+    await expect(empPass).toHaveValue("");
+    await expect(adminEmail).toHaveValue("");
+    await expect(adminPass).toHaveValue("");
+
+    // Verify Employee Check-In / Check-Out still works manually on the same page
+    await page.getByLabel("1. Assigned Shift").selectOption({ index: 1 });
+    await empId.fill("RST-001");
+    await empPass.fill("ResetPass!2026");
+    await page.getByRole("button", { name: "Check In" }).click();
+    await expect(page.getByText("Check-in recorded for Selam Bekele")).toBeVisible();
+    await expect(empId).toHaveValue("");
+    await expect(empPass).toHaveValue("");
+  });
 });

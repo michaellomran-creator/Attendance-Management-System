@@ -106,7 +106,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
 
   const formRef = useRef<HTMLFormElement | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wasCompressedRef = useRef(isCompressed);
+  const wasExpandedRef = useRef(isExpanded);
 
   const resetAttendanceForm = useCallback(() => {
     setShiftId("");
@@ -190,6 +190,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
   }, []);
 
   useEffect(() => {
+    formRef.current?.reset();
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
         resetAttendanceForm();
@@ -211,15 +212,15 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
   }, [resetAttendanceForm]);
 
   useEffect(() => {
-    if (!wasCompressedRef.current && isCompressed) {
+    if (wasExpandedRef.current && !isExpanded) {
       Promise.resolve().then(() => {
         resetAttendanceForm();
         setFeedback(null);
         setSubmitError(null);
       });
     }
-    wasCompressedRef.current = isCompressed;
-  }, [isCompressed, resetAttendanceForm]);
+    wasExpandedRef.current = isExpanded;
+  }, [isExpanded, resetAttendanceForm]);
 
   const handleAuthorizeTerminal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -323,6 +324,7 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
         setTerminalToken("");
         setPortalContext(null);
         setTerminalError(err.message);
+        resetAttendanceForm();
         return;
       }
       setSubmitError(
@@ -443,8 +445,13 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
                 <MonitorSmartphone className="w-4 h-4 text-[#8AB7B4] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   id="terminal-token-input"
+                  name="terminal_registration_token"
                   type="password"
-                  autoComplete="off"
+                  autoComplete="new-password"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   required
                   value={tokenInput}
                   onFocus={onActivate}
@@ -587,8 +594,13 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
                 </label>
                 <input
                   id="portal-employee-id"
+                  name="kiosk_employee_code"
                   type="text"
-                  autoComplete="off"
+                  autoComplete="one-time-code"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={employeeCode}
                   onFocus={onActivate}
                   onChange={(e) => {
@@ -612,8 +624,13 @@ export const EmployeeAttendancePanel = React.memo(function EmployeeAttendancePan
                   <KeyRound className="w-4 h-4 text-[#8AB7B4] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     id="portal-employee-password"
+                    name="kiosk_attendance_secret"
                     type={showPassword ? "text" : "password"}
-                    autoComplete="off"
+                    autoComplete="new-password"
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
                     value={password}
                     onFocus={onActivate}
                     onChange={(e) => {
